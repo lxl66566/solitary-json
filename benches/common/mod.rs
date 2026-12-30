@@ -15,9 +15,7 @@ pub const TYPED_CORPUS: &str = "typed.json";
 pub const OURS: &str = "solitary-json";
 
 fn corpus(name: &str) -> String {
-    let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "benches", "data", name]
-        .iter()
-        .collect();
+    let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "data", name].iter().collect();
     fs::read_to_string(path.as_path()).expect("corpus file must exist; see benches/data")
 }
 

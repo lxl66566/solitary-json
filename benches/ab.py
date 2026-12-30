@@ -109,7 +109,7 @@ def bench_command(
     target: str, out: Path, args: argparse.Namespace, *, compare_fp: str | None
 ) -> list[str]:
     cmd = [
-        "cargo", "bench", "--locked", "--bench", target, "--",
+        "cargo", "bench", "--locked", "-p", "solitary-json-benches", "--bench", target, "--",
         OURS,
         "--json", str(out),
         "--no-resume",

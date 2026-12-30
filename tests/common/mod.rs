@@ -89,6 +89,13 @@ pub fn mutate_document(rng: &mut Lcg, base: &str) -> String {
     chars.into_iter().collect()
 }
 
+// Recursive DOM operations fit a 2 MiB debug stack on Linux toolchains. MSVC
+// debug frames are larger and the serde serialization path at `MAX_DEPTH`
+// overflows 2 MiB there, so Windows debug workers get extra headroom.
+#[cfg(all(windows, debug_assertions))]
+const WORKER_STACK: usize = 4 * 1024 * 1024;
+
+#[cfg(not(all(windows, debug_assertions)))]
 const WORKER_STACK: usize = 2 * 1024 * 1024;
 
 pub fn on_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {

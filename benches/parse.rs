@@ -21,16 +21,12 @@ use common::TYPED_CORPUS;
 use common::{DOM_CORPORA, OURS, corpus_static, grouped, id, sonic_available};
 use tourbillon::{RegistryBuilder, bench_fn, bench_with_setup_mut};
 
-/// asmjson's assembly path needs AVX-512BW on x86_64; its portable SWAR
-/// fallback is skipped so the row measures the intended SIMD path.
-#[cfg(target_arch = "x86_64")]
+/// asmjson's hand-written assembly only builds with GNU as (unix) and its
+/// SIMD path needs AVX-512BW on x86_64; its portable SWAR fallback is skipped
+/// so the row measures the intended SIMD path.
+#[cfg(all(unix, target_arch = "x86_64"))]
 fn asmjson_available() -> bool {
     std::arch::is_x86_feature_detected!("avx512bw")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn asmjson_available() -> bool {
-    false
 }
 
 fn register_dom(mut registry: RegistryBuilder, name: &str, text: &'static str) -> RegistryBuilder {
@@ -62,6 +58,7 @@ fn register_dom(mut registry: RegistryBuilder, name: &str, text: &'static str) -
         len,
     ));
 
+    #[cfg(all(unix, target_arch = "x86_64"))]
     if asmjson_available() {
         let parse = asmjson::dom_parser();
         registry = registry.bench(grouped(
@@ -178,6 +175,7 @@ fn register_serde(mut registry: RegistryBuilder, text: &'static str) -> Registry
         ));
     }
 
+    #[cfg(all(unix, target_arch = "x86_64"))]
     if asmjson_available() {
         let parse = asmjson::dom_parser();
         registry = registry.bench(grouped(

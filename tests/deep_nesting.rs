@@ -1,5 +1,6 @@
 //! Parser-valid maximum nesting must survive every DOM and serde operation in
-//! a thread with a 2 MiB stack, including unoptimized debug builds where
+//! a worker thread (2 MiB on Linux; MSVC debug frames need more, see
+//! `common::WORKER_STACK`), including unoptimized debug builds where
 //! recursive frames are largest.
 
 mod common;

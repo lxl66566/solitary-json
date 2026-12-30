@@ -586,10 +586,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "solitary-json"
 version = "0.1.0"
 dependencies = [
- "asmjson",
  "fast-float2",
  "fearless_simd",
- "flexon",
  "foldhash",
  "indexmap",
  "itoa",
@@ -597,12 +595,23 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "simdutf8",
+ "zmij",
+]
+
+[[package]]
+name = "solitary-json-benches"
+version = "0.0.0"
+dependencies = [
+ "asmjson",
+ "flexon",
+ "serde",
+ "serde_json",
  "simd-json",
  "simd-json5",
- "simdutf8",
+ "solitary-json",
  "sonic-rs",
  "tourbillon",
- "zmij",
 ]
 
 [[package]]

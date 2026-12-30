@@ -6,7 +6,7 @@
 """Collect tourbillon results into benches/results/ and render SVG charts.
 
 Reads the run documents written to target/tourbillon/{parse,serialize}.json
-by `cargo bench --bench <target> -- --json ...` and writes the JSON record
+by `cargo bench -p solitary-json-benches --bench <target> -- --json ...` and writes the JSON record
 plus throughput charts for the README. Each bench target is a separate
 executable with its own fingerprint, so each writes its own document. A
 second pair of documents, `{parse,serialize}-native.json`, measures
@@ -274,7 +274,7 @@ def run_benches(args: argparse.Namespace) -> None:
     for mapping, prefix_args, env in runs:
         for target, out in mapping.items():
             cmd = [
-                "cargo", "bench", "--locked", "--bench", target, "--",
+                "cargo", "bench", "--locked", "-p", "solitary-json-benches", "--bench", target, "--",
                 *prefix_args,
                 "--json", str(out),
                 *common,
@@ -486,7 +486,7 @@ def main() -> None:
         run_benches(args)
 
     if not any(path.is_file() for path in RUN_JSON.values()):
-        sys.exit(f"no run documents in {RUN_DIR}; run `cargo bench --bench <target> -- --json ...` first")
+        sys.exit(f"no run documents in {RUN_DIR}; run `cargo bench -p solitary-json-benches --bench <target> -- --json ...` first")
     docs = load_docs()
     results = collect_run(docs)
     if not results:

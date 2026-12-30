@@ -18,10 +18,10 @@ use super::{iter::IntoIter, map::Map};
 /// ([`to_string`](crate::to_string), [`to_vec`](crate::to_vec), their pretty
 /// variants, and `Display`) and [`Value::into_owned`] use explicit heap
 /// stacks; `Clone`, `PartialEq`, `Drop`, and serde serialization recurse but
-/// fit a 2 MiB debug thread stack at this depth. Serde deserialization
-/// recurses through visitor frames and may require a larger stack. Hand-built
-/// values deeper than this bound are the caller's responsibility for the
-/// recursive operations.
+/// fit a 2 MiB debug thread stack at this depth (MSVC debug frames are larger
+/// and exceed it). Serde deserialization recurses through visitor frames and
+/// may require a larger stack. Hand-built values deeper than this bound are
+/// the caller's responsibility for the recursive operations.
 pub const MAX_DEPTH: usize = 1024;
 
 /// A JSON string. Borrows from the input when no unescaping was needed and

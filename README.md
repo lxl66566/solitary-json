@@ -30,7 +30,14 @@ Disable default features for a DOM-only build. More usage, including `Map` entri
 
 ## Benchmarks
 
-In the recorded benchmark run, `solitary-json` has the highest throughput in native serialization and both typed serde operations. It parses 1.3–2.1x faster than `simd-json` and 2.0–4.2x faster than `serde_json`, while `sonic-rs`, `asmjson`, and `flexon` are faster on most native parse corpora. Native serialization is 1.9–4.3x faster than `simd-json`. Typed deserialization and serialization are 1.2–1.9x and 2.8–3.6x faster than all other implementations. Per-corpus values are in [`benches/results/benchmarks.json`](benches/results/benchmarks.json).
+In the recorded benchmark run, `solitary-json` has the highest throughput in native serialization, typed deserialization, and typed serialization.
+
+- Native parse: 1.3–2.2x faster than `simd-json` and 2.0–4.2x faster than `serde_json`. `sonic-rs` (native build) and `asmjson` still parse faster, and `flexon` is faster only on `twitter.json`.
+- Native serialization: 1.9–4.3x faster than `simd-json`.
+- Typed deserialization: 1.2–1.9x faster than every other implementation.
+- Typed serialization: 2.8–3.6x faster than every other implementation.
+
+Per-corpus values are in [`benches/results/benchmarks.json`](benches/results/benchmarks.json).
 
 ![Native parse benchmarks](benches/results/parse.svg)
 

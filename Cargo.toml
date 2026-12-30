@@ -44,9 +44,9 @@ zmij          = "1.0"
 # compiles every dev-dependency here for `cargo test`, which must stay lean
 # and must build on the MSVC toolchain.
 fearless_simd = { version = "1.2", features = ["force_support_fallback"] }
-rand          = "0.10.3"
-serde         = { version = "1.0.229", features = ["derive"] }
-serde_json    = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+rand          = "0.10.5"
+serde         = { version = "1.0.230", features = ["derive"] }
+serde_json    = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 
 [features]
 default = ["serde"]

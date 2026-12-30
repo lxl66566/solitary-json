@@ -14,13 +14,13 @@ serde   = ["dep:serde", "solitary-json/serde"]
 
 [dependencies]
 flexon        = "0.4.9"
-serde         = { version = "1.0.229", optional = true, features = ["derive"] }
-serde_json    = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+serde         = { version = "1.0.230", optional = true, features = ["derive"] }
+serde_json    = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 simd-json     = "0.19.0"
 simd-json5    = "0.4.0"
 solitary-json = { path = ".." }
-sonic-rs      = "0.5.12"
-tourbillon    = "0.4.1"
+sonic-rs      = "0.5.13"
+tourbillon    = "0.5"
 
 # Hand-written AVX-512BW assembly in GNU as syntax; MSVC cannot assemble it.
 [target.'cfg(unix)'.dependencies]

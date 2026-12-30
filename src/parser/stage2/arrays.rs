@@ -1,0 +1,186 @@
+//! Array element parsing, flat scalar runs, and vector growth.
+
+use super::{
+    state::{ArrState, INITIAL_ARRAY_CAPACITY},
+    tokens::{comma_follows, is_token_entry, parse_token_at_byte},
+};
+use crate::{Result, value::Value};
+
+/// Maximum element count for the flat scalar-array fast path. Longer arrays
+/// use the generic container frame, which scans each element once.
+const FLAT_ARRAY_MAX_ELEMENTS: usize = 8;
+
+/// Pre-scan a complete flat scalar array whose opening `[` is consumed and
+/// whose first element entry is at `start`. Returns the index entry just
+/// past the closing `]` and the element count, or `None` when the entries
+/// are not a short flat scalar array. Performs no span or index mutation.
+#[inline(always)]
+#[allow(clippy::inline_always)] // folded into the flat-array run loop
+fn scan_flat_scalar_array(bytes: &[u8], index: &[u32], start: usize) -> Option<(usize, usize)> {
+    let len = index.len();
+    // Two-element scalar arrays (coordinate pairs) skip the counted loop setup.
+    if len - start >= 4 {
+        // SAFETY: `start + 3 < index.len()`; stage 1 emits offsets inside
+        // `bytes`.
+        let first = unsafe { *index.get_unchecked(start) };
+        let second = unsafe { *index.get_unchecked(start + 2) };
+        if is_token_entry(unsafe { *bytes.get_unchecked(first as usize) })
+            && is_token_entry(unsafe { *bytes.get_unchecked(second as usize) })
+            && unsafe { *bytes.get_unchecked(*index.get_unchecked(start + 1) as usize) } == b','
+            && unsafe { *bytes.get_unchecked(*index.get_unchecked(start + 3) as usize) } == b']'
+        {
+            return Some((start + 4, 2));
+        }
+    }
+    let mut p = start;
+    let mut count = 0_usize;
+    loop {
+        // Each element consumes an entry pair: the scalar and the following
+        // comma or closing bracket.
+        if len - p < 2 {
+            return None;
+        }
+        // SAFETY: `p + 1 < index.len()`; stage 1 emits offsets inside `bytes`.
+        let entry = unsafe { *index.get_unchecked(p) };
+        if !is_token_entry(unsafe { *bytes.get_unchecked(entry as usize) }) {
+            return None;
+        }
+        let next = unsafe { *index.get_unchecked(p + 1) };
+        let nb = unsafe { *bytes.get_unchecked(next as usize) };
+        count += 1;
+        if nb == b']' {
+            return Some((p + 2, count));
+        }
+        if nb != b',' || count >= FLAT_ARRAY_MAX_ELEMENTS {
+            return None;
+        }
+        p += 2;
+    }
+}
+
+/// Parse the `count` bare-token elements of a pre-scanned flat scalar array
+/// starting at element entry `start`, stepping over each element's comma.
+/// The pre-scan verified the entry layout and closing bracket, so the vector
+/// is sized once with no growth check per element.
+#[inline(always)]
+#[allow(clippy::inline_always)] // keeps the flat-array element loop with its caller
+fn parse_flat_scalar_leaf<'a>(
+    bytes: &'a [u8],
+    index: &[u32],
+    start: usize,
+    count: usize,
+) -> Result<Vec<Value<'a>>> {
+    let mut leaf: Vec<Value<'a>> = Vec::with_capacity(count);
+    let ptr = leaf.as_mut_ptr();
+    let mut q = start;
+    for written in 0..count {
+        // SAFETY: stage 1 emits offsets inside `bytes`.
+        let off = unsafe { *index.get_unchecked(q) } as usize;
+        let b = unsafe { *bytes.get_unchecked(off) };
+        let v = parse_token_at_byte(bytes, off, b)?;
+        // SAFETY: the pre-scan counted `count` elements and the vector has
+        // capacity `count`; the slot at `written` is uninitialized, and
+        // publishing the new length moves `v` into the vector. An error in a
+        // later element drops the prefix through the length.
+        unsafe {
+            ptr.add(written).write(v);
+            leaf.set_len(written + 1);
+        }
+        q += 2;
+    }
+    Ok(leaf)
+}
+
+/// Parse a run of sibling flat scalar arrays as elements of the open array
+/// frame `items`/`state`. The caller has consumed the opening `[` of the
+/// first array and verified that its first element entry at `*idx` starts a
+/// bare token. On success returns `true` after appending every parsed array
+/// and advancing `*idx` and `*state` as the generic walk would; returns
+/// `false` without mutating anything when the first array is not flat. A
+/// later sibling that is not flat stops the run unconsumed and leaves the
+/// generic walk to handle it.
+#[inline(never)]
+pub(super) fn try_parse_flat_scalar_run<'a>(
+    items: &mut Vec<Value<'a>>,
+    state: &mut ArrState,
+    idx: &mut usize,
+    bytes: &'a [u8],
+    index: &[u32],
+) -> Result<bool> {
+    let mut progressed = false;
+    let mut start = *idx;
+    while let Some((end, count)) = scan_flat_scalar_array(bytes, index, start) {
+        let leaf = parse_flat_scalar_leaf(bytes, index, start, count)?;
+        *idx = end;
+        array_push_after(items, state, Value::Array(leaf), bytes, index, idx);
+        progressed = true;
+        if *state != ArrState::Value {
+            break;
+        }
+        let Some(&open) = index.get(*idx) else {
+            break;
+        };
+        // SAFETY: stage 1 emits offsets inside `bytes`.
+        if unsafe { *bytes.get_unchecked(open as usize) } != b'[' {
+            break;
+        }
+        start = *idx + 1;
+    }
+    Ok(progressed)
+}
+
+/// Append one value to an array frame and consume a following comma, moving
+/// the frame to the next value state or the comma/close state.
+#[inline(always)]
+#[allow(clippy::inline_always)] // removes the per-value call from the array loop
+pub(super) fn array_push_after<'a>(
+    items: &mut Vec<Value<'a>>,
+    state: &mut ArrState,
+    value: Value<'a>,
+    bytes: &[u8],
+    index: &[u32],
+    idx: &mut usize,
+) {
+    push_array_item(items, value);
+    if comma_follows(bytes, index, *idx) {
+        *idx += 1;
+        *state = ArrState::Value;
+    } else {
+        *state = ArrState::CommaOrClose;
+    }
+}
+
+/// Append one array element. Array frames receive the standard initial
+/// block at creation; later growth quadruples capacity to cut the
+/// reallocation chain of larger arrays.
+#[inline]
+pub(super) fn push_array_item<'a>(items: &mut Vec<Value<'a>>, v: Value<'a>) {
+    let len = items.len();
+    debug_assert!(items.capacity() >= INITIAL_ARRAY_CAPACITY);
+    if len == items.capacity() {
+        grow_array_items(items, len);
+    }
+    // SAFETY: capacity exceeds the length after the growth check above, so
+    // the slot at `len` is uninitialized; writing it and publishing the new
+    // length moves `v` into the vector.
+    unsafe {
+        items.as_mut_ptr().add(len).write(v);
+        items.set_len(len + 1);
+    }
+}
+
+/// Grow a non-empty array vector that is full at `len`. Arrays of arrays
+/// grow by 8x: their elements are themselves allocations, so reallocation
+/// copies dominate. Other arrays quadruple while at most 256 elements to
+/// keep small allocations compact, then grow by 8x to halve copies for large
+/// arrays.
+#[inline(never)]
+fn grow_array_items(items: &mut Vec<Value<'_>>, len: usize) {
+    let arrays_of_arrays = matches!(items.first(), Some(Value::Array(_)));
+    let additional = if arrays_of_arrays || len >= 256 {
+        len.saturating_mul(7)
+    } else {
+        len.saturating_mul(3)
+    };
+    items.reserve(additional);
+}

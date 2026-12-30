@@ -1,0 +1,82 @@
+[package]
+name         = "solitary-json"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.89"
+description  = "SIMD-accelerated JSON parser and serializer with serde support"
+repository   = "https://github.com/lxl66566/solitary-json"
+license      = "MIT OR Apache-2.0"
+keywords     = ["json", "parser", "serde", "simd"]
+categories   = ["encoding", "parser-implementations"]
+include      = [
+  "/LICENSE-*",
+  "/README.md",
+  "/examples/**",
+  "/src/**",
+  "/tests/**"
+]
+
+[[example]]
+name              = "typed"
+required-features = ["serde"]
+
+[[bench]]
+harness = false
+name    = "parse"
+
+[[bench]]
+harness = false
+name    = "serialize"
+
+[dependencies]
+fast-float2   = "0.2"
+fearless_simd = "1.2"
+foldhash      = "0.2"
+indexmap      = "2"
+itoa          = "1.0"
+memchr        = "2"
+serde         = { version = "1", optional = true }
+simdutf8      = "0.1"
+zmij          = "1.0"
+
+[dev-dependencies]
+asmjson       = { version = "0.2.6", features = ["serde"] }
+fearless_simd = { version = "1.2", features = ["force_support_fallback"] }
+flexon        = "0.4.9"
+rand          = "0.10.3"
+serde         = { version = "1.0.229", features = ["derive"] }
+serde_json    = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+simd-json     = "0.19.0"
+simd-json5    = "0.4.0"
+sonic-rs      = "0.5.12"
+tourbillon    = "0.4.1"
+
+[features]
+default = ["serde"]
+serde   = ["dep:serde", "indexmap/serde"]
+
+[lints.clippy]
+all                     = { level = "warn", priority = -1 }
+cargo                   = { level = "warn", priority = -1 }
+doc_markdown            = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+multiple_crate_versions = "allow"
+pedantic                = { level = "warn", priority = -1 }
+wildcard_imports        = "allow"
+
+[lints.rust]
+unsafe_code           = "allow"
+unused_qualifications = "warn"
+
+[profile.bench]
+debug         = 1
+codegen-units = 1
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+
+# Kernels instantiate in this crate; keep dependency codegen unoptimized.
+[profile.release.package.fearless_simd]
+opt-level = 0

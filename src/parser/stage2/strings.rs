@@ -20,7 +20,7 @@ pub(crate) struct StringSpans<'a> {
 /// Advance-only cursor over one ordered span table. `build` unpacks stage
 /// 1's slices into a raw begin/end pair so the hot string path compares one
 /// pointer instead of slicing metadata.
-pub(super) struct SpanCursor<'a> {
+pub(crate) struct SpanCursor<'a> {
     ptr: *const Span,
     end: *const Span,
     marker: core::marker::PhantomData<&'a [Span]>,
@@ -29,7 +29,7 @@ pub(super) struct SpanCursor<'a> {
 impl<'a> SpanCursor<'a> {
     #[inline(always)]
     #[allow(clippy::inline_always)] // folds the cursor pair into the string walk
-    pub(super) fn new(spans: &'a [Span]) -> Self {
+    pub(crate) fn new(spans: &'a [Span]) -> Self {
         Self {
             ptr: spans.as_ptr(),
             // One past the end of the same slice allocation.
@@ -69,7 +69,7 @@ impl<'a> SpanCursor<'a> {
 /// output's initial capacity while the full validating scan still runs.
 #[inline(always)]
 #[allow(clippy::inline_always)] // keeps the clean-span slice on the hot path
-pub(super) fn parse_string_spanned<'a>(
+pub(crate) fn parse_string_spanned<'a>(
     bytes: &'a [u8],
     open: usize,
     clean: &mut SpanCursor<'_>,

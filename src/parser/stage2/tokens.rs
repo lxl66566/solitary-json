@@ -20,7 +20,7 @@ pub(crate) fn parse_token_at(bytes: &[u8], off: usize) -> Result<Value<'static>>
 /// Parse the bare token whose first byte `b` is already loaded.
 #[inline(always)]
 #[allow(clippy::inline_always)] // removes the per-value call from the hot walk
-pub(super) fn parse_token_at_byte(bytes: &[u8], off: usize, b: u8) -> Result<Value<'static>> {
+pub(crate) fn parse_token_at_byte(bytes: &[u8], off: usize, b: u8) -> Result<Value<'static>> {
     if b.wrapping_sub(b'0') <= 9 {
         return number::parse_at(bytes, off);
     }
@@ -73,6 +73,6 @@ pub(super) fn is_scalar_entry(b: u8) -> bool {
 /// generic walk so string parsing stays free of the run's frame state.
 #[inline(always)]
 #[allow(clippy::inline_always)] // folds the byte-class check into the run loop
-pub(super) fn is_token_entry(b: u8) -> bool {
+pub(crate) fn is_token_entry(b: u8) -> bool {
     CLASSES[usize::from(b)] & class::TOKEN != 0
 }

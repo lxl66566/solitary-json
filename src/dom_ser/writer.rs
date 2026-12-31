@@ -139,6 +139,30 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
         Self { out, indent: 0 }
     }
 
+    /// Write a signed integer value.
+    #[inline(always)]
+    pub(crate) fn write_i64(&mut self, value: i64) {
+        self.out.extend_i64(value);
+    }
+
+    /// Write an unsigned integer value.
+    #[inline(always)]
+    pub(crate) fn write_u64(&mut self, value: u64) {
+        self.out.extend_u64(value);
+    }
+
+    /// Append raw JSON bytes already validated by the caller.
+    #[inline(always)]
+    pub(crate) fn write_raw(&mut self, bytes: &[u8]) {
+        self.out.extend(bytes);
+    }
+
+    /// Append a single raw byte.
+    #[inline(always)]
+    pub(crate) fn write_byte(&mut self, byte: u8) {
+        self.out.push(byte);
+    }
+
     /// Write a non-empty object's members, returning the child frame that must
     /// be descended into, or `None` once the object is closed.
     #[inline(always)]

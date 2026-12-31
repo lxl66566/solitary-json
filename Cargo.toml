@@ -1,5 +1,5 @@
 [workspace]
-members        = ["benches"]
+members        = ["benches", "crates/solitary-json-python"]
 default-members = ["."]
 exclude        = ["fuzz"]
 
@@ -51,6 +51,7 @@ serde_json    = { version = "1.0.157", features = ["float_roundtrip", "preserve_
 [features]
 default = ["serde"]
 serde   = ["dep:serde", "indexmap/serde"]
+python  = []
 
 [lints.clippy]
 all                     = { level = "warn", priority = -1 }

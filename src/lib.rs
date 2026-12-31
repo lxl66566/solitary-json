@@ -33,6 +33,9 @@
 mod dom_ser;
 pub mod error;
 mod lazy;
+#[cfg(feature = "python")]
+#[doc(hidden)]
+pub mod pyext;
 #[cfg(feature = "serde")]
 pub mod ser;
 pub mod value;

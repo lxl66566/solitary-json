@@ -11,10 +11,10 @@
 mod arrays;
 mod objects;
 mod state;
-mod strings;
+pub(crate) mod strings;
 #[cfg(test)]
 mod tests;
-mod tokens;
+pub(crate) mod tokens;
 mod walk;
 
 pub(crate) use strings::StringSpans;

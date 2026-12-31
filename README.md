@@ -44,3 +44,7 @@ Per-corpus values are in [`benches/results/benchmarks.json`](benches/results/ben
 ![Native serialize benchmarks](benches/results/serialize.svg)
 
 ![Typed serde benchmarks](benches/results/serde.svg)
+
+## Python extension
+
+An experimental CPython extension lives under `crates/solitary-json-python` and exposes `solitary_json` (`loads`, `dumps`, `dumps_pretty`, `dumps_bytes`). It targets CPython 3.10+ GIL builds and builds with `python3 python/build_ext.py`; tests run with `PYTHONPATH=python python3 -m unittest discover -s python/tests`. Parsing builds Python objects directly from the stage-1 index with a per-parse key intern cache; serialization walks Python objects through the shared writer core. Integer literals wider than `u64`/`i64` stay exact Python integers, non-finite floats serialize as `null`, and syntax errors raise `solitary_json.JSONDecodeError` (a `ValueError` subclass) with line, column, and character offset in the message.

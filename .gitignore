@@ -1,2 +1,5 @@
 /target
 __pycache__/
+python/solitary_json/_solitary_json*.so
+python/solitary_json/_solitary_json*.dylib
+python/solitary_json/_solitary_json*.pyd

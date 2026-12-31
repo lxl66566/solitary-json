@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,9 @@ def main() -> None:
     subprocess.run(
         ["cargo", "build", "--release", "-p", "solitary-json-python"],
         cwd=ROOT,
+        # The Windows build links the import library of the invoking
+        # interpreter; other platforms ignore the variable.
+        env={**os.environ, "PYTHON": sys.executable},
         check=True,
     )
     suffix = sysconfig.get_config_var("EXT_SUFFIX")

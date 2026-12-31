@@ -110,6 +110,12 @@ pub const METH_O: c_int = 0x0008;
 pub const PYTHON_API_VERSION: c_int = 1013;
 pub const PY_BUF_SIMPLE: c_int = 0;
 
+// Windows link.exe can only resolve data imports through dllimport
+// (`__imp_`) references; the `link` attribute makes rustc emit them for the
+// statics below. `pythonXY` is an alias the extension build script binds to
+// the versioned import library of the linked interpreter. Other platforms
+// resolve the symbols from the interpreter at load time.
+#[cfg_attr(windows, link(name = "pythonXY"))]
 unsafe extern "C" {
     pub fn _Py_IncRef(o: *mut PyObject);
     pub fn _Py_DecRef(o: *mut PyObject);

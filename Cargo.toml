@@ -8,7 +8,7 @@ repository   = "https://github.com/lxl66566/solitary-json"
 license      = "MIT OR Apache-2.0"
 keywords     = ["json", "parser", "serde", "simd"]
 categories   = ["encoding", "parser-implementations"]
-include      = ["/LICENSE-*", "/README.md", "/examples/**", "/src/**", "/tests/**"]
+include      = ["/LICENSE-*", "/README.md", "/build.rs", "/examples/**", "/src/**", "/tests/**"]
 # Bench targets live in the `benches` workspace package; stop root auto-discovery
 # from claiming `benches/*.rs`.
 autobenches  = false

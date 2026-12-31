@@ -3,11 +3,12 @@
 //! String scanning and escape decoding come from `parser::scan`, which borrows
 //! escape-free strings from the input and owns a `String` only when escapes
 //! require decoding. Number tokens come from `parser::number` (`scan` for map
-//! keys, `scan_kind` in the hot value and target paths), which validates the
-//! strict grammar and trailing token boundary, keeps integer variants while
-//! they fit `u64`/`i64` (or decodes exact `u128`/`i128` magnitudes for the wide
-//! numeric methods), and defers float conversion so skipped values stay
-//! unrounded and `f32` targets round once directly from the decimal token.
+//! keys, `scan_kind` for `deserialize_any`/integer/`f32` targets, and
+//! `parse_prefix` for `f64` targets), which validates the strict grammar and
+//! trailing token boundary, keeps integer variants while they fit
+//! `u64`/`i64` (or decodes exact `u128`/`i128` magnitudes for the wide numeric
+//! methods), and defers float conversion so skipped values stay unrounded and
+//! `f32` targets round once directly from the decimal token.
 //!
 //! Visitor errors arrive through [`serde::de::Error`] as unlocated
 //! [`ErrorKind::Custom`] errors; [`from_str`] attaches the current read
@@ -36,9 +37,10 @@
 //! - Byte classification comes from `parser::stage1::is_token_byte`; string scanning, escape
 //!   decoding, and validated slices come from `parser::scan`. A trailing backslash at end of input
 //!   reports `UnterminatedString` at the opening quote, matching the DOM parser. Number tokens come
-//!   from `parser::number` (`scan`/`scan_kind`): errors report `InvalidNumber` at the literal
-//!   start, wide integer magnitudes are decoded through `u128` only when an integer target or key
-//!   asks, and float conversion runs only when a target or `deserialize_any` reads the value.
+//!   from `parser::number` (`scan`/`scan_kind`/`parse_prefix`): errors report `InvalidNumber` at
+//!   the literal start, wide integer magnitudes are decoded through `u128` only when an integer
+//!   target or key asks, and float conversion runs only when a target or `deserialize_any` reads
+//!   the value (`f64` targets fuse it into `parse_prefix`).
 //! - Trailing input after a complete root matches the DOM classification: a byte outside the
 //!   structural, token, whitespace, and string alphabets anywhere in the suffix reports
 //!   `Syntax("unexpected character")` at that byte, while an otherwise stage-1-valid suffix reports

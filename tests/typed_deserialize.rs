@@ -1235,3 +1235,53 @@ fn skipped_numbers_stay_unrounded_and_wide_targets_stay_exact() {
     assert!(de::from_str::<HashMap<F64Key, u8>>(r#"{"1.7976931348623157e308":1}"#).is_ok());
     assert!(de::from_str::<HashMap<F64Key, u8>>(r#"{"1e309":1}"#).is_err());
 }
+
+#[test]
+fn compact_separator_and_number_selector_fast_paths() {
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct Flags {
+        a: bool,
+        b: bool,
+    }
+
+    assert_eq!(
+        de::from_str::<Flags>(r#"{"a":true,"b":false}"#).unwrap(),
+        Flags { a: true, b: false }
+    );
+    assert_eq!(
+        de::from_str::<Vec<bool>>("[true,false,true]").unwrap(),
+        vec![true, false, true]
+    );
+    assert_eq!(
+        de::from_str::<Vec<bool>>(" [ true , false , true ] ").unwrap(),
+        vec![true, false, true]
+    );
+
+    for doc in ["truefalse", "falsetrue", "true0", "false_"] {
+        let err = de::from_str::<bool>(doc).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            &ErrorKind::Syntax("unknown literal".into()),
+            "doc {doc:?}"
+        );
+        assert_eq!(err.offset(), 0, "doc {doc:?}");
+    }
+    let err = de::from_str::<Vec<bool>>("[true,falsex]").unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Syntax("unknown literal".into()));
+    assert_eq!(err.offset(), 6);
+
+    for doc in [".", "/"] {
+        let expected = if doc == "." {
+            ErrorKind::InvalidNumber
+        } else {
+            ErrorKind::Syntax("expected value".into())
+        };
+        for err in [
+            de::from_str::<f64>(doc).unwrap_err(),
+            de::from_str::<i64>(doc).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), &expected, "doc {doc:?}");
+            assert_eq!(err.offset(), 0, "doc {doc:?}");
+        }
+    }
+}

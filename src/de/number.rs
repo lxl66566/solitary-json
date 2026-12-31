@@ -128,23 +128,6 @@ fn visit_integer_float<'de, V: Visitor<'de>>(
     visitor.visit_f64(number.to_f64(bytes, start, end)?)
 }
 
-#[allow(clippy::cast_precision_loss)] // integer hints cast exactly as serde's f64 visitor does
-pub(super) fn visit_f64_target<'de, V: Visitor<'de>>(
-    number: NumberKind,
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    visitor: V,
-) -> Result<V::Value> {
-    match number {
-        NumberKind::U64(u) => visitor.visit_u64(u),
-        NumberKind::I64(i) => visitor.visit_i64(i),
-        NumberKind::BigInt { .. } | NumberKind::Float { .. } => {
-            visitor.visit_f64(number.to_f64(bytes, start, end)?)
-        },
-    }
-}
-
 pub(super) fn visit_f32_target<'de, V: Visitor<'de>>(
     number: NumberKind,
     bytes: &[u8],

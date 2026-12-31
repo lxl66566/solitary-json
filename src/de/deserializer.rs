@@ -6,14 +6,14 @@ use super::{
     access::{EnumMapAccess, MapAccess, SeqAccess, UnitVariantAccess},
     error::{error_at, invalid_number, invalid_type_value, is_token_boundary, is_ws},
     number::{
-        scan_number_at, visit_any_number, visit_f32_target, visit_f64_target, visit_integer_target,
+        scan_number_at, visit_any_number, visit_f32_target, visit_integer_target,
         visit_scalar_number_target,
     },
 };
 use crate::{
     Error, ErrorKind, MAX_DEPTH, Result, Str, Value,
     parser::{
-        number::{self, NumberKind},
+        number::{self, Num, NumberKind},
         scan,
         stage1::is_token_byte,
     },
@@ -24,6 +24,18 @@ use crate::{
 enum Literal {
     Null,
     Bool(bool),
+}
+
+/// Little-endian low-word encodings of the accepted boolean spellings.
+const TRUE_BYTES: u32 = u32::from_le_bytes(*b"true");
+const FALSE_BYTES: u64 = u64::from_le_bytes(*b"false\0\0\0");
+
+/// Whether `b` can start a number token. The `'-'..='9'` range also admits
+/// `.`, which the scanner rejects with `InvalidNumber`; `/` is excluded so it
+/// stays a syntax error.
+#[inline]
+const fn is_number_start(b: u8) -> bool {
+    b.wrapping_sub(b'-') <= 12 && b != b'/'
 }
 
 pub(super) struct Deserializer<'de> {
@@ -426,42 +438,66 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)] // low-word comparisons and boundary byte extraction
     fn parse_bool<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
         let bytes = self.bytes;
         let start = self.pos;
-        if start < bytes.len() {
-            // SAFETY: `start < bytes.len()`.
-            let rest = unsafe { bytes.get_unchecked(start..) };
-            let b = unsafe { *rest.get_unchecked(0) };
-            if b == b'f' {
-                if rest.len() > 5 {
-                    // SAFETY: `rest.len() > 5` covers the boundary byte.
-                    if rest.starts_with(b"false")
-                        && !is_token_byte(unsafe { *rest.get_unchecked(5) })
-                    {
-                        self.pos = start + 5;
-                        return visitor.visit_bool(false);
-                    }
-                    return Err(self.unknown_literal());
+        if start + 8 <= bytes.len() {
+            // SAFETY: `start + 8 <= bytes.len()` covers the unaligned load.
+            let word =
+                u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() });
+            if word as u32 == TRUE_BYTES {
+                if !is_token_byte((word >> 32) as u8) {
+                    self.pos = start + 4;
+                    return visitor.visit_bool(true);
                 }
-                if rest.len() == 5 && rest == b"false" {
+                return Err(self.unknown_literal());
+            }
+            if word & 0xff_ffff_ffff == FALSE_BYTES {
+                if !is_token_byte((word >> 40) as u8) {
+                    self.pos = start + 5;
+                    return visitor.visit_bool(false);
+                }
+                return Err(self.unknown_literal());
+            }
+            let b = word as u8;
+            if b == b't' || b == b'f' {
+                return Err(self.unknown_literal());
+            }
+            if b > b' ' {
+                return self.parse_bool_other(b, visitor);
+            }
+        } else {
+            return self.parse_bool_tail(visitor);
+        }
+        self.parse_bool_slow(visitor)
+    }
+
+    /// Literal parsing for the last seven input bytes, where the fast word
+    /// load in [`Self::parse_bool`] does not fit.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)] // cold handler keeps the caller's by-value visitor ABI
+    fn parse_bool_tail<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        let bytes = self.bytes;
+        let start = self.pos;
+        let rest = unsafe { bytes.get_unchecked(start..) };
+        if let Some(&b) = rest.first() {
+            if b == b'f' {
+                if rest.len() >= 5
+                    && rest.starts_with(b"false")
+                    && (rest.len() == 5 || !is_token_byte(rest[5]))
+                {
                     self.pos = start + 5;
                     return visitor.visit_bool(false);
                 }
                 return Err(self.unknown_literal());
             }
             if b == b't' {
-                if rest.len() > 4 {
-                    // SAFETY: `rest.len() > 4` covers the boundary byte.
-                    if rest.starts_with(b"true")
-                        && !is_token_byte(unsafe { *rest.get_unchecked(4) })
-                    {
-                        self.pos = start + 4;
-                        return visitor.visit_bool(true);
-                    }
-                    return Err(self.unknown_literal());
-                }
-                if rest.len() == 4 && rest == b"true" {
+                if rest.len() >= 4
+                    && rest.starts_with(b"true")
+                    && (rest.len() == 4 || !is_token_byte(rest[4]))
+                {
                     self.pos = start + 4;
                     return visitor.visit_bool(true);
                 }
@@ -583,7 +619,7 @@ impl<'de> Deserializer<'de> {
         if start < bytes.len() {
             // SAFETY: `start < bytes.len()`.
             let b = unsafe { *bytes.get_unchecked(start) };
-            if b.wrapping_sub(b'0') <= 9 || b == b'-' {
+            if is_number_start(b) {
                 let number = self.scan_number()?;
                 return visit_integer_target(number, self.bytes, start, self.pos, visitor);
             }
@@ -601,7 +637,7 @@ impl<'de> Deserializer<'de> {
         let Some(b) = self.peek_non_ws() else {
             return Err(self.eof_error());
         };
-        if b.wrapping_sub(b'0') <= 9 || b == b'-' {
+        if is_number_start(b) {
             return self.parse_integer(visitor);
         }
         self.parse_non_number_other(b, visitor)
@@ -613,9 +649,14 @@ impl<'de> Deserializer<'de> {
         if start < bytes.len() {
             // SAFETY: `start < bytes.len()`.
             let b = unsafe { *bytes.get_unchecked(start) };
-            if b.wrapping_sub(b'0') <= 9 || b == b'-' {
-                let number = self.scan_number()?;
-                return visit_f64_target(number, self.bytes, start, self.pos, visitor);
+            if is_number_start(b) {
+                let (num, end) = number::parse_prefix(bytes, start)?;
+                self.pos = end;
+                return match num {
+                    Num::U64(u) => visitor.visit_u64(u),
+                    Num::I64(i) => visitor.visit_i64(i),
+                    Num::F64(f) => visitor.visit_f64(f),
+                };
             }
             if b > b' ' {
                 return self.parse_non_number_other(b, visitor);
@@ -631,7 +672,7 @@ impl<'de> Deserializer<'de> {
         let Some(b) = self.peek_non_ws() else {
             return Err(self.eof_error());
         };
-        if b.wrapping_sub(b'0') <= 9 || b == b'-' {
+        if is_number_start(b) {
             return self.parse_f64(visitor);
         }
         self.parse_non_number_other(b, visitor)
@@ -654,7 +695,7 @@ impl<'de> Deserializer<'de> {
 
     fn parse_f32<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
         if let Some(b) = self.peek_non_ws()
-            && (b.wrapping_sub(b'0') <= 9 || b == b'-')
+            && is_number_start(b)
         {
             let start = self.pos;
             let number = self.scan_number()?;

@@ -41,6 +41,9 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, 'de> {
         } else {
             if self.de.bytes.get(self.de.pos) == Some(&b',') {
                 self.de.pos += 1;
+            } else if self.de.bytes.get(self.de.pos) == Some(&b']') {
+                // Compact ending: skip the whitespace probe.
+                return Ok(None);
             } else {
                 let Some(peek) = self.de.peek_non_ws() else {
                     return Err(self.de.eof_error());
@@ -79,34 +82,54 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
         K: DeserializeSeed<'de>,
     {
         if self.first {
-            let Some(peek) = self.de.peek_non_ws() else {
-                return Err(self.de.eof_error());
-            };
-            match peek {
-                b'}' => return Ok(None),
-                b'"' => {},
-                _ => return Err(self.de.syntax_error("key must be a string")),
-            }
-            self.first = false;
-        } else {
-            if self.de.bytes.get(self.de.pos) == Some(&b',') {
-                self.de.pos += 1;
+            let bytes = self.de.bytes;
+            let pos = self.de.pos;
+            if pos < bytes.len() && unsafe { *bytes.get_unchecked(pos) } == b'"' {
+                // Compact first key starts directly at the quote.
+                self.first = false;
             } else {
                 let Some(peek) = self.de.peek_non_ws() else {
                     return Err(self.de.eof_error());
                 };
                 match peek {
                     b'}' => return Ok(None),
-                    b',' => self.de.pos += 1,
-                    _ => return Err(self.de.syntax_error("expected ',' or '}'")),
+                    b'"' => {},
+                    _ => return Err(self.de.syntax_error("key must be a string")),
                 }
+                self.first = false;
             }
-            if self.de.bytes.get(self.de.pos) != Some(&b'"') {
-                match self.de.peek_non_ws() {
-                    Some(b'"') => {},
-                    Some(b'}') => return Err(self.de.trailing_comma_error()),
-                    Some(_) => return Err(self.de.syntax_error("key must be a string")),
-                    None => return Err(self.de.eof_error()),
+        } else {
+            let bytes = self.de.bytes;
+            let pos = self.de.pos;
+            // Compact `,"` separator: one bounds check and one word read.
+            if pos + 1 < bytes.len()
+                && u16::from_le(unsafe { bytes.as_ptr().add(pos).cast::<u16>().read_unaligned() })
+                    == u16::from_le_bytes(*b",\"")
+            {
+                self.de.pos = pos + 1;
+            } else {
+                if bytes.get(pos) == Some(&b',') {
+                    self.de.pos += 1;
+                } else if bytes.get(pos) == Some(&b'}') {
+                    // Compact ending: skip the whitespace probe.
+                    return Ok(None);
+                } else {
+                    let Some(peek) = self.de.peek_non_ws() else {
+                        return Err(self.de.eof_error());
+                    };
+                    match peek {
+                        b'}' => return Ok(None),
+                        b',' => self.de.pos += 1,
+                        _ => return Err(self.de.syntax_error("expected ',' or '}'")),
+                    }
+                }
+                if self.de.bytes.get(self.de.pos) != Some(&b'"') {
+                    match self.de.peek_non_ws() {
+                        Some(b'"') => {},
+                        Some(b'}') => return Err(self.de.trailing_comma_error()),
+                        Some(_) => return Err(self.de.syntax_error("key must be a string")),
+                        None => return Err(self.de.eof_error()),
+                    }
                 }
             }
         }

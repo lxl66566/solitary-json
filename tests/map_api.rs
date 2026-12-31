@@ -211,6 +211,32 @@ fn map_serde_roundtrip_keeps_order_and_duplicate_semantics() {
 }
 
 #[test]
+fn parsed_object_growth_preserves_order_and_duplicate_semantics() {
+    use std::fmt::Write as _;
+
+    let mut src = String::from("{");
+    for i in 0..45_usize {
+        if i != 0 {
+            src.push(',');
+        }
+        let _ = write!(src, "\"k{i}\":{i}");
+    }
+    src.push_str(",\"k0\":999}");
+    let value = solitary_json::from_str(&src).unwrap();
+    let map = value.as_object().unwrap();
+    assert_eq!(map.len(), 45);
+    assert_eq!(map.get_index(0).unwrap().0.as_str(), "k0");
+    assert_eq!(*map.get_index(0).unwrap().1, Value::U64(999));
+    for i in 0..45_usize {
+        let (key, value) = map.get_index(i).unwrap();
+        assert_eq!(key.as_str(), format!("k{i}"));
+        if i != 0 {
+            assert_eq!(*value, Value::U64(u64::try_from(i).unwrap()));
+        }
+    }
+}
+
+#[test]
 fn map_spills_to_large_and_preserves_duplicate_semantics() {
     let mut map = Map::new();
     for i in 0..32u64 {

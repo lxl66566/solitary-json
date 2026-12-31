@@ -31,8 +31,11 @@ const SMALL_MAP_LIMIT: usize = 9;
 const MIN_LARGE_CAPACITY: usize = 14;
 
 /// Capacity a full small object map spills at during parsing, matching common
-/// object shapes instead of the 8x growth step that overshoots them.
-const PARSER_SPILL_CAPACITY: usize = 40;
+/// object shapes instead of the 8x growth step that overshoots them. The
+/// parser grows a large map after an insertion fills its capacity, so this
+/// leaves one spare slot past common shapes to avoid growing a map that ends
+/// exactly at its spilled capacity.
+const PARSER_SPILL_CAPACITY: usize = 41;
 
 pub(crate) enum MapRepr<'a> {
     Small(Vec<(Str<'a>, Value<'a>)>),
@@ -45,18 +48,27 @@ impl MapRepr<'_> {
         let Self::Small(entries) = core::mem::replace(self, Self::Small(Vec::new())) else {
             unreachable!("spill called on a large map");
         };
-        let capacity = entries
-            .len()
-            .saturating_add(additional)
-            .max(MIN_LARGE_CAPACITY);
+        let len = entries.len();
+        let capacity = len.saturating_add(additional).max(MIN_LARGE_CAPACITY);
         let mut map = IndexMap::with_capacity_and_hasher(capacity, MapBuildHasher);
-        for (key, value) in entries {
+        let mut entries = core::mem::ManuallyDrop::new(entries);
+        let ptr = entries.as_mut_ptr();
+        let block_capacity = entries.capacity();
+        for i in 0..len {
+            // SAFETY: `i < len` and each entry is moved out exactly once; the
+            // buffer is freed below without dropping moved entries.
+            let (key, value) = unsafe { ptr.add(i).read() };
             // Small-map keys are unique, so inserting into the empty map
             // returns `None`; skipping the returned option avoids an
             // unreachable old-value drop check per entry.
-            let previous = map.insert(key, value);
+            let (_, previous) = map.insert_full(key, value);
             debug_assert!(previous.is_none());
             core::mem::forget(previous);
+        }
+        if block_capacity != 0 {
+            // SAFETY: every entry was moved out above and the buffer is not
+            // used again.
+            unsafe { dealloc_slice(ptr, block_capacity) };
         }
         *self = Self::Large(Box::new(map));
     }
@@ -314,19 +326,12 @@ impl<'a> Map<'a> {
                 insert_small_entry(entries, key, value);
             },
             MapRepr::Large(map) => {
-                let len = map.len();
-                if len == map.capacity() {
-                    let additional = if len >= 1024 {
-                        len
-                    } else if len >= 128 {
-                        len.saturating_mul(15)
-                    } else {
-                        len.saturating_mul(7)
-                    };
-                    map.reserve(additional);
-                }
                 let (_, previous) = map.insert_full(key, value);
                 drop(previous);
+                let len = map.len();
+                if len == map.capacity() {
+                    grow_full_large_parser_map(map, len);
+                }
             },
         }
     }
@@ -352,19 +357,12 @@ impl<'a> Map<'a> {
                 insert_small_entry_slot(entries, key, Value::Null)
             },
             MapRepr::Large(map) => {
-                let len = map.len();
-                if len == map.capacity() {
-                    let additional = if len >= 1024 {
-                        len
-                    } else if len >= 128 {
-                        len.saturating_mul(15)
-                    } else {
-                        len.saturating_mul(7)
-                    };
-                    map.reserve(additional);
-                }
                 let (index, previous) = map.insert_full(key, Value::Null);
                 drop(previous);
+                let len = map.len();
+                if len == map.capacity() {
+                    grow_full_large_parser_map(map, len);
+                }
                 let (_, slot) = map.get_index_mut(index).expect("inserted slot exists");
                 core::ptr::from_mut(slot)
             },
@@ -662,6 +660,23 @@ impl<'a> Map<'a> {
             None => MapEntry::Vacant(VacantEntry { map: self, key }),
         }
     }
+}
+
+/// Grow a parser large map that became full at `len`. Outlined so the object
+/// member loop keeps only the capacity check after its insertion.
+#[inline(never)]
+fn grow_full_large_parser_map<'a>(
+    map: &mut IndexMap<Str<'a>, Value<'a>, MapBuildHasher>,
+    len: usize,
+) {
+    let additional = if len >= 1024 {
+        len
+    } else if len >= 128 {
+        len.saturating_mul(15)
+    } else {
+        len.saturating_mul(7)
+    };
+    map.reserve(additional);
 }
 
 /// Insert a placeholder member into a parser-created small map and return a

@@ -25,12 +25,25 @@ pub(crate) fn parse_token_at_byte(bytes: &[u8], off: usize, b: u8) -> Result<Val
         return number::parse_at(bytes, off);
     }
     match b {
-        b'-' | b'+' | b'.' => number::parse_at(bytes, off),
-        b't' if complete_token_at(bytes, off, b"true") => Ok(Value::Bool(true)),
-        b'f' if complete_token_at(bytes, off, b"false") => Ok(Value::Bool(false)),
-        b'n' if complete_token_at(bytes, off, b"null") => Ok(Value::Null),
-        _ => Err(syntax("unknown literal", bytes, off)),
+        b'-' | b'+' | b'.' => return number::parse_at(bytes, off),
+        b't' => {
+            if complete_token_at(bytes, off, b"true") {
+                return Ok(Value::Bool(true));
+            }
+        },
+        b'f' => {
+            if complete_token_at(bytes, off, b"false") {
+                return Ok(Value::Bool(false));
+            }
+        },
+        b'n' => {
+            if complete_token_at(bytes, off, b"null") {
+                return Ok(Value::Null);
+            }
+        },
+        _ => {},
     }
+    Err(syntax("unknown literal", bytes, off))
 }
 
 /// Whether the exact `literal` starts at `off` and is not continued by a
@@ -38,19 +51,13 @@ pub(crate) fn parse_token_at_byte(bytes: &[u8], off: usize, b: u8) -> Result<Val
 #[inline(always)]
 #[allow(clippy::inline_always)] // folds literal checks into the token dispatch
 fn complete_token_at(bytes: &[u8], off: usize, literal: &[u8]) -> bool {
-    let Some(end) = off.checked_add(literal.len()) else {
+    let Some(rest) = bytes.get(off..) else {
         return false;
     };
-    let Some(tail) = bytes.get(off..end) else {
-        return false;
-    };
-    if tail != literal {
+    if rest.len() < literal.len() || &rest[..literal.len()] != literal {
         return false;
     }
-    match bytes.get(end) {
-        Some(&b) => !is_token_byte(b),
-        None => true,
-    }
+    rest.len() == literal.len() || !is_token_byte(rest[literal.len()])
 }
 
 /// Whether the next index entry at `idx` is a comma.

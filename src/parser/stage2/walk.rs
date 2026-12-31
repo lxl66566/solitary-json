@@ -93,6 +93,9 @@ pub(crate) fn build<'a>(
     // covers the whole walk.
     let mut stack: Vec<Frame<'a>> = Vec::with_capacity(16);
     let len = index.len();
+    // The root entry guarantees `len >= 1`; `last_start` is the final valid
+    // entry index.
+    let last_start = len - 1;
     let mut idx = 1_usize;
     'walk: loop {
         if idx >= len {
@@ -259,7 +262,7 @@ pub(crate) fn build<'a>(
                                     &mut clean_spans,
                                     &mut dirty_spans,
                                 )?;
-                                if idx + 1 >= len {
+                                if idx >= last_start {
                                     if idx >= len {
                                         return Err(Error::at(
                                             ErrorKind::UnexpectedEof,
@@ -294,7 +297,7 @@ pub(crate) fn build<'a>(
                                 let next_key = if value_cls & class::TOKEN != 0 {
                                     let v = parse_token_at_byte(bytes, value_off, value_b)?;
                                     map.insert_from_parser(key, v);
-                                    object_after_member(bytes, index, &mut idx, state)
+                                    object_after_member(bytes, index, &mut idx, state, last_start)
                                 } else if value_cls & class::QUOTE != 0 {
                                     let v = Value::Str(parse_string_spanned(
                                         bytes,
@@ -303,7 +306,7 @@ pub(crate) fn build<'a>(
                                         &mut dirty_spans,
                                     )?);
                                     map.insert_from_parser(key, v);
-                                    object_after_member(bytes, index, &mut idx, state)
+                                    object_after_member(bytes, index, &mut idx, state, last_start)
                                 } else {
                                     match value_b {
                                         b'[' => {
@@ -314,16 +317,24 @@ pub(crate) fn build<'a>(
                                                     value_off,
                                                 ));
                                             }
-                                            if let Some(&close) = index.get(idx)
-                                                && unsafe { *bytes.get_unchecked(close as usize) }
-                                                    == b']'
+                                            // SAFETY: `idx <= last_start` keeps
+                                            // the index read in bounds; stage 1
+                                            // emits offsets inside `bytes`.
+                                            if idx <= last_start
+                                                && unsafe {
+                                                    *bytes.get_unchecked(
+                                                        *index.get_unchecked(idx) as usize
+                                                    )
+                                                } == b']'
                                             {
                                                 idx += 1;
                                                 map.insert_from_parser(
                                                     key,
                                                     Value::Array(Vec::new()),
                                                 );
-                                                object_after_member(bytes, index, &mut idx, state)
+                                                object_after_member(
+                                                    bytes, index, &mut idx, state, last_start,
+                                                )
                                             } else {
                                                 *pending_slot = map.insert_parser_slot(key);
                                                 break 'dispatch Step::PushArray;
@@ -337,16 +348,24 @@ pub(crate) fn build<'a>(
                                                     value_off,
                                                 ));
                                             }
-                                            if let Some(&close) = index.get(idx)
-                                                && unsafe { *bytes.get_unchecked(close as usize) }
-                                                    == b'}'
+                                            // SAFETY: `idx <= last_start` keeps
+                                            // the index read in bounds; stage 1
+                                            // emits offsets inside `bytes`.
+                                            if idx <= last_start
+                                                && unsafe {
+                                                    *bytes.get_unchecked(
+                                                        *index.get_unchecked(idx) as usize
+                                                    )
+                                                } == b'}'
                                             {
                                                 idx += 1;
                                                 map.insert_from_parser(
                                                     key,
                                                     Value::Object(Map::new()),
                                                 );
-                                                object_after_member(bytes, index, &mut idx, state)
+                                                object_after_member(
+                                                    bytes, index, &mut idx, state, last_start,
+                                                )
                                             } else {
                                                 *pending_slot = map.insert_parser_slot(key);
                                                 break 'dispatch Step::PushObject;
@@ -425,21 +444,21 @@ pub(crate) fn build<'a>(
                 let Frame::Array { items, .. } = top else {
                     unreachable!("array close matched an array frame");
                 };
-                let Some(mut parent) = stack.pop() else {
+                let Some(parent) = stack.pop() else {
                     return finish_root(bytes, index, idx, Value::Array(items));
                 };
-                deliver_and_advance(&mut parent, Value::Array(items), bytes, index, &mut idx);
                 top = parent;
+                deliver_and_advance(&mut top, Value::Array(items), bytes, index, &mut idx);
             },
             Step::CloseObject => {
                 let Frame::Object { map, .. } = top else {
                     unreachable!("object close matched an object frame");
                 };
-                let Some(mut parent) = stack.pop() else {
+                let Some(parent) = stack.pop() else {
                     return finish_root(bytes, index, idx, Value::Object(map));
                 };
-                deliver_and_advance(&mut parent, Value::Object(map), bytes, index, &mut idx);
                 top = parent;
+                deliver_and_advance(&mut top, Value::Object(map), bytes, index, &mut idx);
             },
         }
     }

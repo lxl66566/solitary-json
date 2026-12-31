@@ -808,6 +808,7 @@ fn drop_key_in_place(key: &mut Str<'_>) {
 
 /// Returns `true` when a value slot owns no storage to release.
 #[inline(always)]
+#[allow(clippy::inline_always)] // keeps the scalar pair slot tests inline
 fn is_trivial_slot(slot: &Value<'_>) -> bool {
     matches!(
         slot,

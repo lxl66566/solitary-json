@@ -827,6 +827,8 @@ fn decimal_fast_paths_and_tail_boundaries_match_std() {
 }
 
 #[test]
+#[allow(clippy::cast_precision_loss)] // integer tokens compare through their f64 rounding
+#[allow(clippy::cast_possible_truncation)] // digit counts are 14 or 15
 fn short_integer_and_fourteen_digit_fraction_paths_match_std() {
     let tokens = [
         "1",
@@ -873,6 +875,7 @@ fn short_integer_and_fourteen_digit_fraction_paths_match_std() {
 }
 
 #[test]
+#[allow(clippy::cast_precision_loss)] // integer tokens compare through their f64 rounding
 fn long_integer_runs_continue_after_sixteen_digits() {
     for token in [
         "1234567890123456",

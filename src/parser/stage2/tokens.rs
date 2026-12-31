@@ -56,6 +56,7 @@ const fn build_actions() -> [u8; 256] {
 
 /// Stage-2 action bits for an index entry byte; see [`action`].
 #[inline(always)]
+#[allow(clippy::inline_always)] // folds the action-table load into the stage-2 dispatch loop
 pub(super) fn byte_actions(b: u8) -> u8 {
     ACTIONS[usize::from(b)]
 }

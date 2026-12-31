@@ -1599,9 +1599,11 @@ fn scalar_pair_arrays_drop_through_map_and_array_paths() {
 
     let static_keys = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
     let mut large = Map::with_capacity(16);
-    for index in 0..16u64 {
+    // The run spans 16 members; only the first eight index the static key table.
+    #[allow(clippy::needless_range_loop)]
+    for index in 0..16 {
         let key = if index < 8 {
-            Str::Static(static_keys[index as usize])
+            Str::Static(static_keys[index])
         } else {
             Str::Dynamic(format!("large\nkey{index}"))
         };
@@ -1609,7 +1611,7 @@ fn scalar_pair_arrays_drop_through_map_and_array_paths() {
             nested.clone()
         } else {
             pair([
-                Value::U64(index),
+                Value::U64(index as u64),
                 Value::Str(Str::Dynamic(format!("v{index}"))),
             ])
         };
@@ -1621,7 +1623,7 @@ fn scalar_pair_arrays_drop_through_map_and_array_paths() {
         large
             .get("large\nkey9")
             .and_then(Value::as_array)
-            .map(|a| a.len()),
+            .map(<[Value]>::len),
         Some(2)
     );
     drop(large);

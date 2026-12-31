@@ -140,24 +140,28 @@ impl<W: Sink, const PRETTY: bool> Writer<W, PRETTY> {
     }
 
     /// Write a signed integer value.
+    #[cfg(feature = "python")]
     #[inline(always)]
     pub(crate) fn write_i64(&mut self, value: i64) {
         self.out.extend_i64(value);
     }
 
     /// Write an unsigned integer value.
+    #[cfg(feature = "python")]
     #[inline(always)]
     pub(crate) fn write_u64(&mut self, value: u64) {
         self.out.extend_u64(value);
     }
 
     /// Append raw JSON bytes already validated by the caller.
+    #[cfg(feature = "python")]
     #[inline(always)]
     pub(crate) fn write_raw(&mut self, bytes: &[u8]) {
         self.out.extend(bytes);
     }
 
     /// Append a single raw byte.
+    #[cfg(feature = "python")]
     #[inline(always)]
     pub(crate) fn write_byte(&mut self, byte: u8) {
         self.out.push(byte);

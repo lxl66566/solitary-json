@@ -778,7 +778,11 @@ fn finish_scanned_fraction_fallback(
 /// initializes the accumulator directly instead of going through the checked
 /// chunk accumulator; longer runs fall back to the general chunk scanner.
 #[inline(always)]
-#[allow(clippy::inline_always, clippy::cast_ptr_alignment)] // folds into the number dispatch; unaligned integer-word loads
+#[allow(
+    clippy::inline_always,
+    clippy::cast_ptr_alignment,
+    clippy::cast_possible_truncation
+)] // folds into the number dispatch; unaligned integer-word loads; digit lanes truncate to bytes
 fn consume_leading_digits(
     bytes: &[u8],
     i: usize,

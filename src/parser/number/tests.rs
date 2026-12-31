@@ -825,3 +825,75 @@ fn decimal_fast_paths_and_tail_boundaries_match_std() {
     };
     assert_eq!(got.to_bits(), (-0.0_f64).to_bits());
 }
+
+#[test]
+fn short_integer_and_fourteen_digit_fraction_paths_match_std() {
+    let tokens = [
+        "1",
+        "-1",
+        "1.5",
+        "9.5",
+        "3.141592653589793",
+        "123.45678901234567",
+        "999.99999999999999",
+        "-123.45678901234567",
+        "-0.12345678901234567",
+        "0.00000000000012345",
+        "12.34567890123456",
+        "-99.98765432109876",
+    ];
+    for token in tokens {
+        let bytes = token.as_bytes();
+        let expect: f64 = token.parse().unwrap();
+        match parse_prefix(bytes, 0).unwrap().0 {
+            Num::U64(u) => assert_eq!(u as f64, expect, "{token}"),
+            Num::I64(i) => assert_eq!(i as f64, expect, "{token}"),
+            Num::F64(f) => assert_eq!(f.to_bits(), expect.to_bits(), "{token}"),
+        }
+        // Padded beyond the 20-byte short-integer bound takes the general path.
+        let padded = format!("[{token},padding-after-the-number]");
+        match parse_prefix(padded.as_bytes(), 1).unwrap().0 {
+            Num::U64(u) => assert_eq!(u as f64, expect, "{token}"),
+            Num::I64(i) => assert_eq!(i as f64, expect, "{token}"),
+            Num::F64(f) => assert_eq!(f.to_bits(), expect.to_bits(), "{token}"),
+        }
+    }
+    // Fourteen and fifteen digit fraction windows pack the expected operands.
+    for (token, digits) in [("12.34567890123456", 14_u64), ("12.345678901234567", 15)] {
+        let acc = token.replace('.', "").parse::<u64>().unwrap();
+        let bytes = format!("[{token},padding-after-the-number]");
+        let scanned = scan(bytes.as_bytes(), 1).unwrap();
+        let NumberKind::Float { acc: got, meta } = scanned.kind else {
+            panic!("expected Float for {token}");
+        };
+        let parts = FloatParts::decode(got, meta);
+        assert_eq!(parts.acc, acc, "{token}");
+        assert_eq!(parts.dec_exp, -(digits as i32));
+    }
+}
+
+#[test]
+fn long_integer_runs_continue_after_sixteen_digits() {
+    for token in [
+        "1234567890123456",
+        "12345678901234567890",
+        "18446744073709551615",
+        "18446744073709551616",
+        "999999999999999999999999999999",
+    ] {
+        let expect = token.parse::<f64>().unwrap();
+        let value = parse_at(token.as_bytes(), 0).unwrap();
+        match value {
+            Value::U64(u) => assert_eq!(u as f64, expect, "{token}"),
+            Value::F64(f) => assert_eq!(f.to_bits(), expect.to_bits(), "{token}"),
+            other => panic!("{token} parsed as {other:?}"),
+        }
+        let padded = format!("[{token},padding-after-the-number]");
+        let value = parse_at(padded.as_bytes(), 1).unwrap();
+        match value {
+            Value::U64(u) => assert_eq!(u as f64, expect, "{token}"),
+            Value::F64(f) => assert_eq!(f.to_bits(), expect.to_bits(), "{token}"),
+            other => panic!("{token} parsed as {other:?}"),
+        }
+    }
+}

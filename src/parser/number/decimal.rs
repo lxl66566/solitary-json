@@ -157,7 +157,7 @@ pub(super) fn div_pow10_round(significant: u64, k: usize, neg: bool) -> f64 {
     // The 54-bit mantissa drops 9 or 10 bits of the high word; a low-product
     // carry can change it only when the low 9 bits are all set (conservative
     // by one bit when `upperbit` is 1).
-    if hi & 0x1ff == 0x1ff {
+    if (hi.wrapping_add(1) & 0x1ff) == 0 {
         let second_hi = ((u128::from(w) * u128::from(entry.lo)) >> 64) as u64;
         let new_lo = lo.wrapping_add(second_hi);
         if second_hi > new_lo {

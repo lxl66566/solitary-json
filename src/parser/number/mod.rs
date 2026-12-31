@@ -46,7 +46,7 @@ mod tests;
 use decimal::{exact_scaled, exact_scaled_neg, parse_f32_checked, parse_f64_checked};
 use digits::{
     POW10_U64, accumulate_u128, combine_eight_digits, consume_digits, consume_digits_chunk,
-    non_digit_mask, parse_eight_digits, value_of_digits,
+    non_digit_mask, parse_eight_digits, push_digits, value_of_digits,
 };
 
 use crate::{
@@ -482,7 +482,7 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
         return Err(invalid(bytes, offset));
     }
     let first = unsafe { *bytes.get_unchecked(i) };
-    let first_digit = u64::from(first.wrapping_sub(b'0'));
+    let first_digit = first.wrapping_sub(b'0');
     if first_digit > 9 {
         return Err(invalid(bytes, offset));
     }
@@ -503,7 +503,7 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
         if unsafe { *bytes.get_unchecked(i + 2) } == b'.' {
             let d1 = unsafe { *bytes.get_unchecked(i + 1) }.wrapping_sub(b'0');
             if d1 <= 9 {
-                acc = first_digit * 10 + u64::from(d1);
+                acc = u64::from(first_digit) * 10 + u64::from(d1);
                 digits = 2;
                 i += 2;
                 fast_dot = true;
@@ -517,91 +517,102 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
         i = consume_digits_chunk_or_general(bytes, i, &mut acc, &mut overflow, &mut digits);
     }
 
-    if i < len && unsafe { *bytes.get_unchecked(i) } == b'.' {
-        i += 1;
-        let frac_start = i;
-        // Fewer than four integer digits cannot have set `overflow`, so the
-        // 16-byte fraction window can accumulate straight into `acc`.
-        // The two-digit fast path already checked `digits <= 3` and the window bound.
-        if fast_dot || (digits <= 3 && frac_start + 16 <= len) {
-            // SAFETY: the window check covers both unaligned reads.
-            let ptr = unsafe { bytes.as_ptr().add(frac_start).cast::<u64>() };
-            let w0 = u64::from_le(unsafe { ptr.read_unaligned() });
-            let m0 = non_digit_mask(w0);
-            if m0 != 0 {
-                let n = (m0.trailing_zeros() / 8) as usize;
-                if n == 0 {
-                    return Err(invalid(bytes, offset));
-                }
-                // SAFETY: `n` is in `1..=7`, inside `POW10_U64`.
-                let pow = unsafe { *POW10_U64.get_unchecked(n) };
-                acc = acc * pow + value_of_digits(w0, n);
-                i = frac_start + n;
-                #[allow(clippy::cast_possible_wrap)]
-                let dec_exp = -(n as i64);
-                // `n <= 7` keeps `i` inside the 16-byte window.
-                if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
-                    let (parts, end) =
-                        finish_scanned_float_token(bytes, offset, i, acc, false, dec_exp, neg)?;
-                    return sink.float_parts(bytes, offset, parts, end);
-                }
-                return Ok(sink.exact_fraction(acc, n, neg, i));
-            }
-            let w1 = u64::from_le(unsafe { ptr.add(1).read_unaligned() });
-            let m1 = non_digit_mask(w1);
-            if m1 != 0 {
-                let v0 = u64::from(parse_eight_digits(w0));
-                // A full 15-digit fraction is the only case where the last
-                // byte of the window is the first non-digit; it also keeps the
-                // exponent constant so conversion specializes on `10^-15`.
-                if m1 == 1 << 63 {
-                    let v1 = u64::from(combine_eight_digits(
-                        w1.wrapping_sub(0x3030_3030_3030_3030) << 8,
-                    ));
-                    acc = (acc * 100_000_000 + v0) * 10_000_000 + v1;
-                    i = frac_start + 15;
-                    if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
-                        let (parts, end) =
-                            finish_scanned_float_token(bytes, offset, i, acc, false, -15, neg)?;
-                        return sink.float_parts(bytes, offset, parts, end);
-                    }
-                    return Ok(sink.exact_fraction(acc, 15, neg, i));
-                }
-                let n = (m1.trailing_zeros() / 8) as usize;
-                let frac_len = if n == 0 {
-                    acc = acc * 100_000_000 + v0;
-                    8
-                } else {
-                    // SAFETY: `n` is in `1..=6`, inside `POW10_U64`.
-                    let pow = unsafe { *POW10_U64.get_unchecked(n) };
-                    acc = (acc * 100_000_000 + v0) * pow + value_of_digits(w1, n);
-                    8 + n
-                };
-                i = frac_start + frac_len;
-                #[allow(clippy::cast_possible_wrap)]
-                let dec_exp = -(frac_len as i64);
-                // `frac_len <= 15` keeps `i` inside the 16-byte window.
-                if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
-                    let (parts, end) =
-                        finish_scanned_float_token(bytes, offset, i, acc, false, dec_exp, neg)?;
-                    return sink.float_parts(bytes, offset, parts, end);
-                }
-                return Ok(sink.exact_fraction(acc, frac_len, neg, i));
-            }
-        }
-        let (parts, end) = finish_scanned_fraction_fallback(
-            bytes, offset, frac_start, acc, overflow, digits, neg,
-        )?;
-        return sink.float_parts(bytes, offset, parts, end);
-    }
-
     if i < len {
         let b = unsafe { *bytes.get_unchecked(i) };
+        if b == b'.' {
+            i += 1;
+            let frac_start = i;
+            // Fewer than four integer digits cannot have set `overflow`, so the
+            // 16-byte fraction window can accumulate straight into `acc`.
+            // The two-digit fast path already checked `digits <= 3` and the window bound.
+            if fast_dot || (digits <= 3 && frac_start + 16 <= len) {
+                // SAFETY: the window check covers both unaligned reads.
+                let ptr = unsafe { bytes.as_ptr().add(frac_start).cast::<u64>() };
+                let w0 = u64::from_le(unsafe { ptr.read_unaligned() });
+                let m0 = non_digit_mask(w0);
+                if m0 != 0 {
+                    let n = (m0.trailing_zeros() / 8) as usize;
+                    if n == 0 {
+                        return Err(invalid(bytes, offset));
+                    }
+                    // SAFETY: `n` is in `1..=7`, inside `POW10_U64`.
+                    let pow = unsafe { *POW10_U64.get_unchecked(n) };
+                    acc = acc * pow + value_of_digits(w0, n);
+                    i = frac_start + n;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let dec_exp = -(n as i64);
+                    // `n <= 7` keeps `i` inside the 16-byte window.
+                    if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
+                        let Some((parts, end)) =
+                            finish_scanned_float_token(bytes, i, acc, false, dec_exp, neg)
+                        else {
+                            return Err(invalid(bytes, offset));
+                        };
+                        return sink.float_parts(bytes, offset, parts, end);
+                    }
+                    return Ok(sink.exact_fraction(acc, n, neg, i));
+                }
+                let w1 = u64::from_le(unsafe { ptr.add(1).read_unaligned() });
+                let m1 = non_digit_mask(w1);
+                if m1 != 0 {
+                    let v0 = u64::from(parse_eight_digits(w0));
+                    // A full 15-digit fraction is the only case where the last
+                    // byte of the window is the first non-digit; it also keeps the
+                    // exponent constant so conversion specializes on `10^-15`.
+                    if m1 == 1 << 63 {
+                        let v1 = u64::from(combine_eight_digits(
+                            w1.wrapping_sub(0x3030_3030_3030_3030) << 8,
+                        ));
+                        acc = (acc * 100_000_000 + v0) * 10_000_000 + v1;
+                        i = frac_start + 15;
+                        if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
+                            let Some((parts, end)) =
+                                finish_scanned_float_token(bytes, i, acc, false, -15, neg)
+                            else {
+                                return Err(invalid(bytes, offset));
+                            };
+                            return sink.float_parts(bytes, offset, parts, end);
+                        }
+                        return Ok(sink.exact_fraction(acc, 15, neg, i));
+                    }
+                    let n = (m1.trailing_zeros() / 8) as usize;
+                    let frac_len = if n == 0 {
+                        acc = acc * 100_000_000 + v0;
+                        8
+                    } else {
+                        // SAFETY: `n` is in `1..=6`, inside `POW10_U64`.
+                        let pow = unsafe { *POW10_U64.get_unchecked(n) };
+                        acc = (acc * 100_000_000 + v0) * pow + value_of_digits(w1, n);
+                        8 + n
+                    };
+                    i = frac_start + frac_len;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let dec_exp = -(frac_len as i64);
+                    // `frac_len <= 15` keeps `i` inside the 16-byte window.
+                    if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
+                        let Some((parts, end)) =
+                            finish_scanned_float_token(bytes, i, acc, false, dec_exp, neg)
+                        else {
+                            return Err(invalid(bytes, offset));
+                        };
+                        return sink.float_parts(bytes, offset, parts, end);
+                    }
+                    return Ok(sink.exact_fraction(acc, frac_len, neg, i));
+                }
+            }
+            let (parts, end) = finish_scanned_fraction_fallback(
+                bytes, offset, frac_start, acc, overflow, digits, neg,
+            )?;
+            return sink.float_parts(bytes, offset, parts, end);
+        }
         if is_token_byte(b) {
             if b != b'e' && b != b'E' {
                 return Err(invalid(bytes, offset));
             }
-            let (parts, end) = finish_scanned_float_token(bytes, offset, i, acc, overflow, 0, neg)?;
+            let Some((parts, end)) = finish_scanned_float_token(bytes, i, acc, overflow, 0, neg)
+            else {
+                return Err(invalid(bytes, offset));
+            };
             return sink.float_parts(bytes, offset, parts, end);
         }
     }
@@ -628,17 +639,16 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
 #[inline(never)]
 fn finish_scanned_float_token(
     bytes: &[u8],
-    offset: usize,
     mut i: usize,
     acc: u64,
     overflow: bool,
     dec_exp: i64,
     neg: bool,
-) -> Result<(FloatParts, usize)> {
+) -> Option<(FloatParts, usize)> {
     let len = bytes.len();
     let b = unsafe { *bytes.get_unchecked(i) };
     if b != b'e' && b != b'E' {
-        return Err(invalid(bytes, offset));
+        return None;
     }
     let mut exp_value = 0_i64;
     i += 1;
@@ -661,7 +671,7 @@ fn finish_scanned_float_token(
         i += 1;
     }
     if i == exp_start {
-        return Err(invalid(bytes, offset));
+        return None;
     }
     if exp_neg {
         exp_value = -exp_value;
@@ -670,9 +680,9 @@ fn finish_scanned_float_token(
     // The stage-1 token run may extend past a grammatically valid number
     // (`1e2x`); any remaining token byte is part of the same invalid literal.
     if i < len && is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
-        return Err(invalid(bytes, offset));
+        return None;
     }
-    Ok((FloatParts::new(acc, overflow, dec_exp, neg), i))
+    Some((FloatParts::new(acc, overflow, dec_exp, neg), i))
 }
 
 /// Finish the generic fraction path (long runs, large integer parts, or
@@ -753,7 +763,11 @@ fn finish_scanned_fraction_fallback(
     if i < len {
         let b = unsafe { *bytes.get_unchecked(i) };
         if is_token_byte(b) {
-            return finish_scanned_float_token(bytes, offset, i, acc, overflow, dec_exp, neg);
+            let Some(parts) = finish_scanned_float_token(bytes, i, acc, overflow, dec_exp, neg)
+            else {
+                return Err(invalid(bytes, offset));
+            };
+            return Ok(parts);
         }
     }
     Ok((FloatParts::new(acc, overflow, dec_exp, neg), i))
@@ -780,6 +794,16 @@ fn consume_leading_digits(
         // The first byte is a non-zero digit, so the run ends at `1..=7`.
         let n = (m0.trailing_zeros() / 8) as usize;
         debug_assert!(n > 0);
+        if n == 3 {
+            // Three-digit integer parts dominate coordinate pairs and skip
+            // the width dispatch in `value_of_digits`.
+            let d = w0.wrapping_sub(0x3030_3030_3030_3030);
+            *acc = u64::from(d as u8) * 100
+                + u64::from((d >> 8) as u8) * 10
+                + u64::from((d >> 16) as u8);
+            *digits = 3;
+            return i + 3;
+        }
         *acc = value_of_digits(w0, n);
         *digits = n;
         return i + n;
@@ -808,7 +832,16 @@ fn consume_leading_digits(
         *digits = 8 + n;
         return i + 8 + n;
     }
-    consume_digits_chunk_or_general(bytes, i, acc, overflow, digits)
+    // Sixteen full digits: consume the already-loaded chunk instead of
+    // re-reading it in the general scanner.
+    let v = u64::from(parse_eight_digits(w0)) * POW10_U64[8] + u64::from(parse_eight_digits(w1));
+    push_digits(acc, overflow, digits, v, 16);
+    let (end, next_acc, next_overflow, next_digits) =
+        consume_digits(bytes, i + 16, *acc, *overflow, *digits);
+    *acc = next_acc;
+    *overflow = next_overflow;
+    *digits = next_digits;
+    end
 }
 
 /// Consume a digit run with the single-chunk fast path, falling back to the

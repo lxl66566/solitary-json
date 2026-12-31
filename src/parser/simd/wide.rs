@@ -165,7 +165,12 @@ pub(super) fn scan_wide<S: Simd>(
                                 let closers = real & !parity;
                                 emit = (emit & !inside) | opens;
                                 out_len += unsafe {
-                                    write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
+                                    write_bit_offsets_compress(
+                                        simd,
+                                        out_ptr.add(out_len),
+                                        pos,
+                                        emit,
+                                    )
                                 };
                                 let count = closers.count_ones() as usize;
                                 spans.reserve(count);

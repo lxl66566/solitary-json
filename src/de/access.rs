@@ -3,7 +3,7 @@
 use serde::de::{self, DeserializeSeed, EnumAccess, VariantAccess, Visitor};
 
 use super::{deserializer::Deserializer, error::unit_variant_error, map_key::MapKeyDeserializer};
-use crate::{Error, Result};
+use crate::{Error, Result, parser::scan};
 
 pub(super) struct SeqAccess<'b, 'de> {
     pub(super) de: &'b mut Deserializer<'de>,
@@ -81,9 +81,10 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
     where
         K: DeserializeSeed<'de>,
     {
+        let open;
+        let bytes = self.de.bytes;
+        let pos = self.de.pos;
         if self.first {
-            let bytes = self.de.bytes;
-            let pos = self.de.pos;
             if pos < bytes.len() && unsafe { *bytes.get_unchecked(pos) } == b'"' {
                 // Compact first key starts directly at the quote.
                 self.first = false;
@@ -98,18 +99,17 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
                 }
                 self.first = false;
             }
+            open = self.de.pos;
         } else {
-            let bytes = self.de.bytes;
-            let pos = self.de.pos;
             // Compact `,"` separator: one bounds check and one word read.
             if pos + 1 < bytes.len()
                 && u16::from_le(unsafe { bytes.as_ptr().add(pos).cast::<u16>().read_unaligned() })
                     == u16::from_le_bytes(*b",\"")
             {
-                self.de.pos = pos + 1;
+                open = pos + 1;
             } else {
                 if bytes.get(pos) == Some(&b',') {
-                    self.de.pos += 1;
+                    self.de.pos = pos + 1;
                 } else if bytes.get(pos) == Some(&b'}') {
                     // Compact ending: skip the whitespace probe.
                     return Ok(None);
@@ -123,7 +123,7 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
                         _ => return Err(self.de.syntax_error("expected ',' or '}'")),
                     }
                 }
-                if self.de.bytes.get(self.de.pos) != Some(&b'"') {
+                if bytes.get(self.de.pos) != Some(&b'"') {
                     match self.de.peek_non_ws() {
                         Some(b'"') => {},
                         Some(b'}') => return Err(self.de.trailing_comma_error()),
@@ -131,10 +131,13 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
                         None => return Err(self.de.eof_error()),
                     }
                 }
+                open = self.de.pos;
             }
         }
-        let key = self.de.parse_string()?;
-        seed.deserialize(MapKeyDeserializer::new(key)).map(Some)
+        let scanned = scan::scan_string(bytes, open)?;
+        self.de.pos = scanned.end;
+        seed.deserialize(MapKeyDeserializer::new(scanned.value))
+            .map(Some)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>

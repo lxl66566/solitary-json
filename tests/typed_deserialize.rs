@@ -1285,3 +1285,18 @@ fn compact_separator_and_number_selector_fast_paths() {
         }
     }
 }
+
+#[test]
+fn map_key_scan_errors_keep_locations() {
+    let cases = [
+        (r#"{"a":1,"bc"#, ErrorKind::UnterminatedString, 7),
+        (r#"{"a":1, "bc"#, ErrorKind::UnterminatedString, 8),
+        (r#"{"a":1,"b\q":2}"#, ErrorKind::InvalidEscape, 9),
+        (r#"{"a\q":1}"#, ErrorKind::InvalidEscape, 3),
+    ];
+    for (doc, expected, offset) in cases {
+        let err = de::from_str::<HashMap<String, u8>>(doc).unwrap_err();
+        assert_eq!(err.kind(), &expected, "doc {doc:?}");
+        assert_eq!(err.offset(), offset, "doc {doc:?}");
+    }
+}

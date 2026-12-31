@@ -619,7 +619,7 @@ impl<'de> Deserializer<'de> {
         if start < bytes.len() {
             // SAFETY: `start < bytes.len()`.
             let b = unsafe { *bytes.get_unchecked(start) };
-            if is_number_start(b) {
+            if b.wrapping_sub(b'0') <= 9 || is_number_start(b) {
                 let number = self.scan_number()?;
                 return visit_integer_target(number, self.bytes, start, self.pos, visitor);
             }
@@ -649,7 +649,7 @@ impl<'de> Deserializer<'de> {
         if start < bytes.len() {
             // SAFETY: `start < bytes.len()`.
             let b = unsafe { *bytes.get_unchecked(start) };
-            if is_number_start(b) {
+            if b.wrapping_sub(b'0') <= 9 || is_number_start(b) {
                 let (num, end) = number::parse_prefix(bytes, start)?;
                 self.pos = end;
                 return match num {

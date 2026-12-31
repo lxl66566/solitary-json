@@ -211,6 +211,23 @@ fn map_serde_roundtrip_keeps_order_and_duplicate_semantics() {
 }
 
 #[test]
+fn parsed_object_duplicate_at_small_limit_stays_small() {
+    let src = r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k4":44}"#;
+    let value = solitary_json::from_str(src).unwrap();
+    let map = value.as_object().unwrap();
+    assert_eq!(map.len(), 9);
+    assert!(map.capacity() <= 9);
+    assert_eq!(
+        map.get_index(4).map(|(key, value)| (key.as_str(), value)),
+        Some(("k4", &Value::U64(44)))
+    );
+    assert_eq!(
+        map_key_names(map),
+        (0..9).map(|i| format!("k{i}")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn parsed_object_growth_preserves_order_and_duplicate_semantics() {
     use std::fmt::Write as _;
 

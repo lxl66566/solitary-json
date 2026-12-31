@@ -93,8 +93,8 @@ impl<'m, 'a> MapEntry<'m, 'a> {
 
 /// A view into an occupied member in a [`Map`].
 pub struct OccupiedEntry<'m, 'a> {
-    pub(super) map: &'m mut Map<'a>,
-    pub(super) index: usize,
+    pub(super) key: &'m Str<'a>,
+    pub(super) value: &'m mut Value<'a>,
 }
 
 impl<'m, 'a> OccupiedEntry<'m, 'a> {
@@ -102,30 +102,21 @@ impl<'m, 'a> OccupiedEntry<'m, 'a> {
     #[must_use]
     #[inline]
     pub fn key(&self) -> &Str<'a> {
-        self.map
-            .get_index(self.index)
-            .expect("occupied entry index")
-            .0
+        self.key
     }
 
     /// Returns a reference to the stored value.
     #[must_use]
     #[inline]
     pub fn get(&self) -> &Value<'a> {
-        self.map
-            .get_index(self.index)
-            .expect("occupied entry index")
-            .1
+        self.value
     }
 
     /// Returns a mutable reference to the stored value.
     #[must_use]
     #[inline]
     pub fn get_mut(&mut self) -> &mut Value<'a> {
-        self.map
-            .get_index_mut(self.index)
-            .expect("occupied entry index")
-            .1
+        self.value
     }
 
     /// Converts the entry into a mutable reference to the stored value tied to
@@ -133,8 +124,7 @@ impl<'m, 'a> OccupiedEntry<'m, 'a> {
     #[must_use]
     #[inline]
     pub fn into_mut(self) -> &'m mut Value<'a> {
-        let Self { map, index } = self;
-        map.get_index_mut(index).expect("occupied entry index").1
+        self.value
     }
 
     /// Replaces the stored value, preserving the stored key and position, and
@@ -142,7 +132,7 @@ impl<'m, 'a> OccupiedEntry<'m, 'a> {
     #[must_use]
     #[inline]
     pub fn insert(&mut self, value: Value<'a>) -> Value<'a> {
-        core::mem::replace(self.get_mut(), value)
+        core::mem::replace(self.value, value)
     }
 }
 
@@ -168,9 +158,6 @@ impl<'m, 'a> VacantEntry<'m, 'a> {
     #[inline]
     pub fn insert(self, value: Value<'a>) -> &'m mut Value<'a> {
         let Self { map, key } = self;
-        let index = map.len();
-        let previous = map.insert(key, value);
-        debug_assert!(previous.is_none());
-        map.get_index_mut(index).expect("inserted entry").1
+        map.insert_vacant(key, value)
     }
 }

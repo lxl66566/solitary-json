@@ -50,7 +50,7 @@ impl MapRepr<'_> {
         };
         let len = entries.len();
         let capacity = len.saturating_add(additional).max(MIN_LARGE_CAPACITY);
-        let mut map = IndexMap::with_capacity_and_hasher(capacity, MapBuildHasher);
+        let mut map = Box::new(IndexMap::with_capacity_and_hasher(capacity, MapBuildHasher));
         let mut entries = core::mem::ManuallyDrop::new(entries);
         let ptr = entries.as_mut_ptr();
         let block_capacity = entries.capacity();
@@ -70,7 +70,10 @@ impl MapRepr<'_> {
             // used again.
             unsafe { dealloc_slice(ptr, block_capacity) };
         }
-        *self = Self::Large(Box::new(map));
+        // SAFETY: the replacement above left an empty `Vec` with no allocation
+        // in `self`; overwriting it without a drop skips the drop glue for that
+        // empty vector.
+        unsafe { core::ptr::write(self, Self::Large(map)) };
     }
 }
 
@@ -306,6 +309,41 @@ impl<'a> Map<'a> {
         None
     }
 
+    /// Inserts a member for a key known to be absent and returns its value
+    /// slot.
+    #[inline]
+    pub(super) fn insert_vacant(&mut self, key: Str<'a>, value: Value<'a>) -> &mut Value<'a> {
+        match &mut *self.repr {
+            MapRepr::Small(entries) => {
+                let len = entries.len();
+                if len == SMALL_MAP_LIMIT {
+                    let previous = self.insert_spilled(key, value);
+                    debug_assert!(previous.is_none());
+                    drop(previous);
+                    return self.get_index_mut(len).expect("inserted slot exists").1;
+                }
+                if len == entries.capacity() {
+                    grow_small_entries(entries);
+                }
+                // SAFETY: the capacity check above leaves space at `len`, and
+                // the slot is written before the vector length grows.
+                unsafe {
+                    let slot = entries.as_mut_ptr().add(len);
+                    core::ptr::addr_of_mut!((*slot).0).write(key);
+                    core::ptr::addr_of_mut!((*slot).1).write(value);
+                    entries.set_len(len + 1);
+                    &mut (*slot).1
+                }
+            },
+            MapRepr::Large(map) => {
+                let (index, previous) = map.insert_full(key, value);
+                debug_assert!(previous.is_none());
+                drop(previous);
+                map.get_index_mut(index).expect("inserted slot exists").1
+            },
+        }
+    }
+
     /// Parser member insertion with the parser growth policy and one
     /// representation resolution per member. Small parser maps always hold
     /// the full small-map block, so their append path needs no capacity check.
@@ -314,7 +352,15 @@ impl<'a> Map<'a> {
     pub(crate) fn insert_from_parser(&mut self, key: Str<'a>, value: Value<'a>) {
         match &mut *self.repr {
             MapRepr::Small(entries) => {
-                if entries.len() == SMALL_MAP_LIMIT {
+                let key_str = key.as_str();
+                for (existing_key, existing_value) in entries.iter_mut() {
+                    if key_bytes_eq(existing_key.as_str(), key_str) {
+                        *existing_value = value;
+                        return;
+                    }
+                }
+                let len = entries.len();
+                if len == SMALL_MAP_LIMIT {
                     (*self.repr).spill(PARSER_SPILL_CAPACITY - SMALL_MAP_LIMIT);
                     let MapRepr::Large(map) = &mut *self.repr else {
                         unreachable!("spill produced a small map");
@@ -323,7 +369,17 @@ impl<'a> Map<'a> {
                     drop(previous);
                     return;
                 }
-                insert_small_entry(entries, key, value);
+                debug_assert!(len < entries.capacity());
+                // SAFETY: parser-created small maps allocate the full
+                // small-map block up front and spill before passing the limit,
+                // so the slot at `len` is uninitialized and inside the
+                // allocation.
+                unsafe {
+                    let slot = entries.as_mut_ptr().add(len);
+                    core::ptr::addr_of_mut!((*slot).0).write(key);
+                    core::ptr::addr_of_mut!((*slot).1).write(value);
+                    entries.set_len(len + 1);
+                }
             },
             MapRepr::Large(map) => {
                 let (_, previous) = map.insert_full(key, value);
@@ -656,7 +712,10 @@ impl<'a> Map<'a> {
             MapRepr::Large(map) => map.get_index_of(&key),
         };
         match index {
-            Some(index) => MapEntry::Occupied(OccupiedEntry { map: self, index }),
+            Some(index) => {
+                let (key, value) = self.get_index_mut(index).expect("occupied entry index");
+                MapEntry::Occupied(OccupiedEntry { key, value })
+            },
             None => MapEntry::Vacant(VacantEntry { map: self, key }),
         }
     }
@@ -708,32 +767,6 @@ fn insert_small_entry_slot<'a>(
         core::ptr::addr_of_mut!((*slot).1).write(value);
         entries.set_len(len + 1);
         core::ptr::addr_of_mut!((*slot).1)
-    }
-}
-
-/// Insert a member into a parser-created small map, replacing an existing
-/// value in place. Duplicate keys keep the first position; a new key appends
-/// without a capacity check because parser small maps hold the full block.
-#[inline(always)]
-#[allow(clippy::inline_always)] // keeps parser member insertion inline
-fn insert_small_entry<'a>(entries: &mut Vec<(Str<'a>, Value<'a>)>, key: Str<'a>, value: Value<'a>) {
-    let key_str = key.as_str();
-    for (existing_key, existing_value) in entries.iter_mut() {
-        if key_bytes_eq(existing_key.as_str(), key_str) {
-            *existing_value = value;
-            return;
-        }
-    }
-    let len = entries.len();
-    debug_assert!(len < SMALL_MAP_LIMIT && len < entries.capacity());
-    // SAFETY: parser-created small maps allocate the full small-map block up
-    // front and spill before passing the limit, so the slot at `len` is
-    // uninitialized and inside the allocation.
-    unsafe {
-        let slot = entries.as_mut_ptr().add(len);
-        core::ptr::addr_of_mut!((*slot).0).write(key);
-        core::ptr::addr_of_mut!((*slot).1).write(value);
-        entries.set_len(len + 1);
     }
 }
 
@@ -879,6 +912,33 @@ fn drop_repr(repr: &mut MapRepr<'_>) {
             let ptr = entries.as_mut_ptr();
             let len = entries.len();
             let capacity = entries.capacity();
+            if len == 2 {
+                // SAFETY: `len == 2`, so both slots are live until the buffer
+                // is freed below.
+                unsafe {
+                    let (key, value) = &mut *ptr;
+                    drop_key_in_place(key);
+                    drop_slot_in_place::<false>(value);
+                    let (key, value) = &mut *ptr.add(1);
+                    drop_key_in_place(key);
+                    drop_slot_in_place::<false>(value);
+                    dealloc_slice(ptr, capacity);
+                }
+                return;
+            }
+            if len == 3 {
+                // SAFETY: `len == 3`, so all three slots are live until the
+                // buffer is freed below.
+                unsafe {
+                    for i in 0..3 {
+                        let (key, value) = &mut *ptr.add(i);
+                        drop_key_in_place(key);
+                        drop_slot_in_place::<false>(value);
+                    }
+                    dealloc_slice(ptr, capacity);
+                }
+                return;
+            }
             for i in 0..len {
                 // SAFETY: `i < len` and the buffer stays allocated until after
                 // the loop.

@@ -773,12 +773,48 @@ fn drop_key_in_place(key: &mut Str<'_>) {
     }
 }
 
+/// Returns `true` when a value slot owns no storage to release.
+#[inline(always)]
+fn is_trivial_slot(slot: &Value<'_>) -> bool {
+    matches!(
+        slot,
+        Value::Null
+            | Value::Bool(_)
+            | Value::I64(_)
+            | Value::U64(_)
+            | Value::F64(_)
+            | Value::Str(Str::Static(_))
+    )
+}
+
+/// Frees a two-element scalar array without entering [`drop_array`].
+#[inline(always)]
+#[allow(clippy::inline_always)] // keeps scalar pair frees in container loops
+fn try_drop_scalar_pair(items: &mut Vec<Value<'_>>) -> bool {
+    if items.len() != 2 {
+        return false;
+    }
+    let ptr = items.as_mut_ptr();
+    // SAFETY: `len == 2`, so both slots are initialized.
+    if !unsafe { is_trivial_slot(&*ptr) && is_trivial_slot(&*ptr.add(1)) } {
+        return false;
+    }
+    let capacity = items.capacity();
+    // SAFETY: `len == 2` implies an allocated buffer and neither slot owns
+    // storage.
+    unsafe { dealloc_slice(ptr, capacity) };
+    true
+}
+
 /// Drops a value slot in place. Scalar and static-string variants need no
 /// work; containers with no allocation are skipped. The caller frees the
 /// containing buffer without dropping its elements.
+///
+/// `FAST_PAIR_ARRAYS` enables inline two-element scalar array drops for
+/// elements of arrays.
 #[inline(always)]
 #[allow(clippy::inline_always)] // keeps scalar slot checks inline in container loops
-fn drop_slot_in_place(slot: &mut Value<'_>) {
+fn drop_slot_in_place<const FAST_PAIR_ARRAYS: bool>(slot: &mut Value<'_>) {
     match slot {
         Value::Null
         | Value::Bool(_)
@@ -791,9 +827,10 @@ fn drop_slot_in_place(slot: &mut Value<'_>) {
             drop(unsafe { core::ptr::read(s) });
         },
         Value::Array(items) => {
-            if items.capacity() != 0 {
-                drop_array(items);
+            if (FAST_PAIR_ARRAYS && try_drop_scalar_pair(items)) || items.capacity() == 0 {
+                return;
             }
+            drop_array(items);
         },
         Value::Object(map) => {
             if matches!(&*map.repr, MapRepr::Small(entries) if entries.capacity() == 0) {
@@ -816,8 +853,8 @@ fn drop_array(items: &mut Vec<Value<'_>>) {
         // SAFETY: `len == 2` means both slots are initialized and live until
         // the buffer is freed below.
         unsafe {
-            drop_slot_in_place(&mut *ptr);
-            drop_slot_in_place(&mut *ptr.add(1));
+            drop_slot_in_place::<true>(&mut *ptr);
+            drop_slot_in_place::<true>(&mut *ptr.add(1));
             dealloc_slice(ptr, capacity);
         }
         return;
@@ -825,7 +862,7 @@ fn drop_array(items: &mut Vec<Value<'_>>) {
     for i in 0..len {
         // SAFETY: `i < len` and the buffer stays allocated until after the
         // loop.
-        drop_slot_in_place(unsafe { &mut *ptr.add(i) });
+        drop_slot_in_place::<true>(unsafe { &mut *ptr.add(i) });
     }
     // SAFETY: every element was processed above and the buffer is not used
     // again.
@@ -847,7 +884,7 @@ fn drop_repr(repr: &mut MapRepr<'_>) {
                 // the loop.
                 let (key, value) = unsafe { &mut *ptr.add(i) };
                 drop_key_in_place(key);
-                drop_slot_in_place(value);
+                drop_slot_in_place::<false>(value);
             }
             // SAFETY: every entry was processed above and the buffer is not
             // used again.

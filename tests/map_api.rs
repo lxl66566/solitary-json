@@ -1547,3 +1547,65 @@ fn map_entry_operations_across_large_mutations() {
         Some(("last", &Value::U64(9)))
     );
 }
+
+#[test]
+fn scalar_pair_arrays_drop_through_map_and_array_paths() {
+    let pair = |values: [Value<'static>; 2]| Value::Array(Vec::from(values));
+    let nested = Value::Array(vec![
+        pair([Value::F64(1.5), Value::F64(-2.25)]),
+        pair([Value::U64(1), Value::Bool(true)]),
+        pair([Value::Null, Value::I64(-7)]),
+        pair([
+            Value::Str(Str::Dynamic("line\nbreak".to_owned())),
+            Value::Str(Str::Static("tail")),
+        ]),
+        Value::Array({
+            let mut overshoot = Vec::with_capacity(5);
+            overshoot.push(Value::Str(Str::Static("left")));
+            overshoot.push(Value::Str(Str::Static("right")));
+            overshoot
+        }),
+    ]);
+    assert_eq!(nested[0][1].as_f64(), Some(-2.25));
+    assert_eq!(nested[3][0].as_str(), Some("line\nbreak"));
+    assert_eq!(nested[4][0].as_str(), Some("left"));
+
+    let mut small = Map::with_capacity(4);
+    small.insert(Str::Static("pairs"), nested.clone());
+    small.insert(Str::Static("empty"), Value::Array(Vec::new()));
+    small.insert(
+        Str::Static("dynamic"),
+        Value::Str(Str::Dynamic("small\nvalue".to_owned())),
+    );
+    assert_eq!(small.get("pairs"), Some(&nested));
+    drop(small);
+
+    let static_keys = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+    let mut large = Map::with_capacity(16);
+    for index in 0..16u64 {
+        let key = if index < 8 {
+            Str::Static(static_keys[index as usize])
+        } else {
+            Str::Dynamic(format!("large\nkey{index}"))
+        };
+        let value = if index % 2 == 0 {
+            nested.clone()
+        } else {
+            pair([
+                Value::U64(index),
+                Value::Str(Str::Dynamic(format!("v{index}"))),
+            ])
+        };
+        large.insert(key, value);
+    }
+    assert_eq!(large.len(), 16);
+    assert_eq!(large.get("k0"), Some(&nested));
+    assert_eq!(
+        large
+            .get("large\nkey9")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
+        Some(2)
+    );
+    drop(large);
+}

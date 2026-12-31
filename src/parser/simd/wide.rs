@@ -52,11 +52,9 @@ pub(super) fn scan_wide<S: Simd>(
                     let rare = first;
                     if rare == 0 {
                         in_token = tok >> 63;
-                        if emit != 0 {
-                            out_len += unsafe {
-                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
-                            };
-                        }
+                        out_len += unsafe {
+                            write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
+                        };
                         pos += 64;
                         continue;
                     }
@@ -101,16 +99,9 @@ pub(super) fn scan_wide<S: Simd>(
                             let opens = quotes & parity;
                             let closers = quotes & !parity;
                             emit = (emit & !inside) | opens;
-                            if emit != 0 {
-                                out_len += unsafe {
-                                    write_bit_offsets_compress(
-                                        simd,
-                                        out_ptr.add(out_len),
-                                        pos,
-                                        emit,
-                                    )
-                                };
-                            }
+                            out_len += unsafe {
+                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
+                            };
                             let count = closers.count_ones() as usize;
                             spans.reserve(count);
                             let sp_ptr = spans.as_mut_ptr();
@@ -173,16 +164,9 @@ pub(super) fn scan_wide<S: Simd>(
                                 let opens = real & parity;
                                 let closers = real & !parity;
                                 emit = (emit & !inside) | opens;
-                                if emit != 0 {
-                                    out_len += unsafe {
-                                        write_bit_offsets_compress(
-                                            simd,
-                                            out_ptr.add(out_len),
-                                            pos,
-                                            emit,
-                                        )
-                                    };
-                                }
+                                out_len += unsafe {
+                                    write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
+                                };
                                 let count = closers.count_ones() as usize;
                                 spans.reserve(count);
                                 dirty_spans.reserve(count);
@@ -272,11 +256,9 @@ pub(super) fn scan_wide<S: Simd>(
                             return Err(Error::syntax("unexpected character", bytes, p));
                         }
                         let out = (emit & (open_bit - 1)) | open_bit;
-                        if out != 0 {
-                            out_len += unsafe {
-                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, out)
-                            };
-                        }
+                        out_len += unsafe {
+                            write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, out)
+                        };
                         let (jump, clean) = match skip_string_simd(simd, bytes, p) {
                             Ok(result) => result,
                             Err(err) => {

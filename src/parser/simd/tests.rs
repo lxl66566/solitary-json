@@ -6,18 +6,18 @@ use fearless_simd::Neon;
 use fearless_simd::{Avx2, Sse2, Sse4_2};
 use fearless_simd::{Level, Simd, dispatch};
 
+use super::{
+    bits::{INDEX_RESERVE_BLOCKS, odd_backslash_ends, prefix_xor},
+    build_index,
+    classify::{classifier, classify_with, string_masks},
+    scan_simd,
+};
 #[cfg(target_arch = "x86_64")]
 use super::{
     bits::{
         block_escaped_mask, prefix_xor_clmul, push_bit_offsets, push_bit_offsets_compress_avx512,
     },
     classify::{build_avx512_lut, classify_avx512_block},
-};
-use super::{
-    bits::{odd_backslash_ends, prefix_xor},
-    build_index,
-    classify::{classifier, classify_with, string_masks},
-    scan_simd,
 };
 use crate::{
     Error, ErrorKind, Result,
@@ -1044,4 +1044,33 @@ fn token_boundary_helper_matches_scalar() {
             assert_eq!(dirty, odirty);
         }
     }
+}
+
+#[test]
+fn span_cursors_commit_across_batches_and_error_paths() {
+    let mut items = Vec::new();
+    for i in 0..3000_usize {
+        items.push(format!("\"s{i}_{}\"", "x".repeat(i % 17)));
+        if i % 7 == 0 {
+            items.push(format!("\"e{i}\\n\\\"\""));
+        }
+    }
+    let doc = format!("[{}]", items.join(","));
+    assert!(doc.len() > INDEX_RESERVE_BLOCKS * 64);
+    differential(doc.as_bytes());
+    assert_eq!(
+        crate::from_str(&doc).unwrap().as_array().unwrap().len(),
+        items.len()
+    );
+    // A stage-1 failure after several span batches must leave the same partial
+    // index and span tables as the scalar oracle.
+    let unterminated = format!("[{},\"open", items.join(","));
+    differential(unterminated.as_bytes());
+    // Escaped strings with and without a quote in a chunk.
+    let escaped = format!(
+        "\"{}\"",
+        "\\n".repeat(100) + &"b".repeat(70) + "\\\"" + &"c".repeat(80)
+    );
+    differential(escaped.as_bytes());
+    assert!(crate::from_str(&escaped).unwrap().as_str().is_some());
 }

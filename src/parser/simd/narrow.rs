@@ -4,7 +4,7 @@ use fearless_simd::Simd;
 
 use super::{
     bits::{
-        BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, prefix_xor, prefix_xor_clmul, push_bit_offsets,
+        BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, prefix_xor, prefix_xor_clmul, write_bit_offsets,
     },
     classify::{classifier, classify_with, string_masks},
     strings::skip_string_simd,
@@ -41,10 +41,34 @@ pub(super) fn scan_narrow<S: Simd>(
         && std::arch::is_x86_feature_detected!("pclmulqdq");
     #[cfg(not(target_arch = "x86_64"))]
     let pclmul = false;
+    let mut index_ptr;
+    let mut index_len;
+    let mut sp_ptr;
+    let mut sp_len;
+    let mut dirty_ptr;
+    let mut dirty_len;
     while pos + 64 <= len {
         let blocks = ((len - pos) / 64).min(INDEX_RESERVE_BLOCKS);
         let limit = pos + blocks * 64;
-        index.reserve(blocks * 64);
+        let index_extra = blocks * 64;
+        if index.capacity() - index.len() < index_extra {
+            index.reserve(index_extra);
+        }
+        // A block emits at most 32 spans (two quote bytes per span), so one
+        // reserve per batch covers every hot and slow-path span write.
+        let span_extra = blocks * 32;
+        if spans.capacity() - spans.len() < span_extra {
+            spans.reserve(span_extra);
+        }
+        if dirty_spans.capacity() - dirty_spans.len() < span_extra {
+            dirty_spans.reserve(span_extra);
+        }
+        index_ptr = index.as_mut_ptr();
+        index_len = index.len();
+        sp_ptr = spans.as_mut_ptr();
+        sp_len = spans.len();
+        dirty_ptr = dirty_spans.as_mut_ptr();
+        dirty_len = dirty_spans.len();
         'blocks: while pos + 64 <= limit {
             let (first, tok, special) = classify_with(&classifier, bytes, pos);
             let block_end = pos + 64;
@@ -59,7 +83,8 @@ pub(super) fn scan_narrow<S: Simd>(
                 // the token state from the last byte, skipping the walk below.
                 in_token = tok >> 63;
                 if emit != 0 {
-                    push_bit_offsets(index, pos, emit);
+                    // SAFETY: the batch reserve covers every emitted bit.
+                    index_len += unsafe { write_bit_offsets(index_ptr.add(index_len), pos, emit) };
                 }
                 pos = block_end;
                 continue;
@@ -90,11 +115,16 @@ pub(super) fn scan_narrow<S: Simd>(
                 let inside = close_mask - open_mask;
                 if bp == b'"' && bq == b'"' && dirty & inside == 0 {
                     let out = (emit & !inside) | open_mask;
-                    push_bit_offsets(index, pos, out);
-                    spans.push(Span {
-                        open: p as u32,
-                        close: q as u32,
-                    });
+                    // SAFETY: the batch reserve covers every emitted bit.
+                    index_len += unsafe { write_bit_offsets(index_ptr.add(index_len), pos, out) };
+                    // SAFETY: the batch reserve covers every span write.
+                    unsafe {
+                        sp_ptr.add(sp_len).write(Span {
+                            open: p as u32,
+                            close: q as u32,
+                        });
+                    }
+                    sp_len += 1;
                     in_token = tok >> 63;
                     pos = block_end;
                     continue;
@@ -121,18 +151,16 @@ pub(super) fn scan_narrow<S: Simd>(
                     let closers = quotes & !parity;
                     emit = (emit & !inside) | opens;
                     if emit != 0 {
-                        push_bit_offsets(index, pos, emit);
+                        // SAFETY: the batch reserve covers every emitted bit.
+                        index_len +=
+                            unsafe { write_bit_offsets(index_ptr.add(index_len), pos, emit) };
                     }
-                    let count = closers.count_ones() as usize;
-                    spans.reserve(count);
-                    let sp_ptr = spans.as_mut_ptr();
-                    let mut sp_len = spans.len();
                     let mut o = opens;
                     let mut c = closers;
                     while c != 0 {
                         let open = pos + o.trailing_zeros() as usize;
                         let close = pos + c.trailing_zeros() as usize;
-                        // SAFETY: the reserve above covers every closer.
+                        // SAFETY: the batch reserve covers every closer.
                         unsafe {
                             sp_ptr.add(sp_len).write(Span {
                                 open: open as u32,
@@ -143,22 +171,33 @@ pub(super) fn scan_narrow<S: Simd>(
                         o &= o - 1;
                         c &= c - 1;
                     }
-                    // SAFETY: every written slot below `sp_len` is a valid Span.
-                    unsafe { spans.set_len(sp_len) };
                     if parity >> 63 != 0 {
                         // The remaining opener starts a string that closes past
                         // the block; the vector skip locates its end and records
                         // whether its whole content is clean.
                         let p = pos + o.trailing_zeros() as usize;
-                        let (jump, clean) = skip_string_simd(simd, bytes, p)?;
+                        let (jump, clean) = match skip_string_simd(simd, bytes, p) {
+                            Ok(result) => result,
+                            Err(err) => {
+                                unsafe {
+                                    index.set_len(index_len);
+                                    spans.set_len(sp_len);
+                                    dirty_spans.set_len(dirty_len);
+                                }
+                                return Err(err);
+                            },
+                        };
                         let span = Span {
                             open: p as u32,
                             close: (jump - 1) as u32,
                         };
+                        // SAFETY: the batch reserve covers this span.
                         if clean {
-                            spans.push(span);
+                            unsafe { sp_ptr.add(sp_len).write(span) };
+                            sp_len += 1;
                         } else {
-                            dirty_spans.push(span);
+                            unsafe { dirty_ptr.add(dirty_len).write(span) };
+                            dirty_len += 1;
                         }
                         in_token = 0;
                         pos = jump;
@@ -172,11 +211,7 @@ pub(super) fn scan_narrow<S: Simd>(
             // The batch reserve covers every entry emitted in this block: each
             // emitted byte contributes at most one index entry, and each string
             // closes at most one span pair. The burst writes below never
-            // reallocate. String openers write through a raw cursor so the hot
-            // per-string path pays no capacity check; `push_bit_offsets` commits
-            // the cursor first because it updates the vector length itself.
-            let mut index_len = index.len();
-            let index_ptr = index.as_mut_ptr();
+            // reallocate, so raw cursors serve both index and span tables.
             while rare != 0 {
                 let cut = rare.trailing_zeros() as usize;
                 // Bulk-push every structural and token start before the next
@@ -187,12 +222,10 @@ pub(super) fn scan_narrow<S: Simd>(
                     let fast = emit & low;
                     emit &= !low;
                     if fast != 0 {
-                        // SAFETY: `index_len <= index.len()` and the reserve above
-                        // keeps 64 entries ahead of it; entries in between were
-                        // written through `index_ptr`.
-                        unsafe { index.set_len(index_len) };
-                        push_bit_offsets(index, pos, fast);
-                        index_len = index.len();
+                        // SAFETY: the batch reserve keeps 64 entries ahead of
+                        // `index_len` for this block.
+                        index_len +=
+                            unsafe { write_bit_offsets(index_ptr.add(index_len), pos, fast) };
                     }
                 }
                 let p = pos + cut; // in bounds: p < block_end <= len
@@ -201,7 +234,11 @@ pub(super) fn scan_narrow<S: Simd>(
                 if b != b'"' {
                     // ASCII reaching the decision walk is never a token,
                     // structural, quote or whitespace byte: it is illegal.
-                    unsafe { index.set_len(index_len) };
+                    unsafe {
+                        index.set_len(index_len);
+                        spans.set_len(sp_len);
+                        dirty_spans.set_len(dirty_len);
+                    }
                     return Err(Error::syntax("unexpected character", bytes, p));
                 }
                 // SAFETY: the block reserve covers this opener.
@@ -221,10 +258,14 @@ pub(super) fn scan_narrow<S: Simd>(
                     if dirty & ((1_u64 << qcut) - 1) & (u64::MAX << (cut + 1)) == 0
                         && unsafe { *bytes.get_unchecked(q) } == b'"'
                     {
-                        spans.push(Span {
-                            open: p as u32,
-                            close: q as u32,
-                        });
+                        // SAFETY: the batch reserve covers this span write.
+                        unsafe {
+                            sp_ptr.add(sp_len).write(Span {
+                                open: p as u32,
+                                close: q as u32,
+                            });
+                        }
+                        sp_len += 1;
                         // Bits strictly above the closing quote; shifting in two
                         // steps stays defined when `qcut == 63`.
                         let keep = (u64::MAX << qcut) << 1;
@@ -236,7 +277,11 @@ pub(super) fn scan_narrow<S: Simd>(
                 let (jump, clean) = match skip_string_simd(simd, bytes, p) {
                     Ok(result) => result,
                     Err(err) => {
-                        unsafe { index.set_len(index_len) };
+                        unsafe {
+                            index.set_len(index_len);
+                            spans.set_len(sp_len);
+                            dirty_spans.set_len(dirty_len);
+                        }
                         return Err(err);
                     },
                 };
@@ -244,15 +289,17 @@ pub(super) fn scan_narrow<S: Simd>(
                     open: p as u32,
                     close: (jump - 1) as u32,
                 };
+                // SAFETY: the batch reserve covers this span write.
                 if clean {
-                    spans.push(span);
+                    unsafe { sp_ptr.add(sp_len).write(span) };
+                    sp_len += 1;
                 } else {
-                    dirty_spans.push(span);
+                    unsafe { dirty_ptr.add(dirty_len).write(span) };
+                    dirty_len += 1;
                 }
                 if jump >= block_end {
                     // A string consumed past the block end: resume scanning at
                     // `jump` (loads are unaligned).
-                    unsafe { index.set_len(index_len) };
                     pos = jump;
                     continue 'blocks;
                 }
@@ -265,15 +312,19 @@ pub(super) fn scan_narrow<S: Simd>(
             // the last string. The block tail carries a token state iff its last
             // byte is a token byte (a whitespace tail leaves tok bit 63 clear,
             // which is the same answer).
-            // SAFETY: `index_len <= index.len()` and the reserve above keeps 64
-            // entries ahead of it; entries in between were written through
-            // `index_ptr`.
-            unsafe { index.set_len(index_len) };
             if emit != 0 {
-                push_bit_offsets(index, pos, emit);
+                // SAFETY: the batch reserve keeps 64 entries ahead of `index_len`.
+                index_len += unsafe { write_bit_offsets(index_ptr.add(index_len), pos, emit) };
             }
             in_token = tok >> 63;
             pos = block_end;
+        }
+        // Commit the raw cursors before the next batch reserve and the scalar
+        // tail observe the vectors.
+        unsafe {
+            index.set_len(index_len);
+            spans.set_len(sp_len);
+            dirty_spans.set_len(dirty_len);
         }
     }
     // Finish the partial trailing block scalar, carrying the token-run state.

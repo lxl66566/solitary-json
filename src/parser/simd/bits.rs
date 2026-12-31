@@ -1,6 +1,5 @@
 //! Bit-mask helpers and offset emitters for the SIMD kernels.
 
-#[cfg(target_arch = "x86_64")]
 use fearless_simd::Simd;
 
 /// Minimum decision bytes in a block for the batch span path, where a clean
@@ -13,9 +12,10 @@ pub(super) const BATCH_MIN_QUOTES: u32 = 3;
 /// every push in its blocks and removes the per-block capacity check.
 pub(super) const INDEX_RESERVE_BLOCKS: usize = 128;
 
-/// [`odd_backslash_ends`] for a block starting outside a string. On x86_64
-/// the alternating-bit constant is materialized inside the block so the path
-/// adds no loop-carried register pressure.
+/// [`odd_backslash_ends`] for a block starting outside a string. The
+/// alternating-bit constant is materialized inside the branch; general
+/// register operands keep the inline asm from reserving fixed registers that
+/// the surrounding block loop wants for its own state.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) fn block_escaped_mask(bs: u64) -> u64 {
@@ -23,27 +23,27 @@ pub(super) fn block_escaped_mask(bs: u64) -> u64 {
     // SAFETY: pure register arithmetic on baseline x86_64 instructions.
     unsafe {
         core::arch::asm!(
-            "mov rcx, 0x5555555555555555",
-            "mov rdx, rax",
-            "shl rdx, 1",
-            "not rdx",
-            "and rdx, rax",
-            "mov r8, rdx",
-            "and r8, rcx",
-            "xor rdx, r8",
-            "add r8, rax",
-            "add rdx, rax",
-            "not rax",
-            "and r8, rax",
-            "and rdx, rax",
-            "xor rdx, r8",
-            "and rdx, rcx",
-            "xor r8, rdx",
-            "mov rax, r8",
-            inout("rax") out,
-            lateout("rcx") _,
-            lateout("rdx") _,
-            lateout("r8") _,
+            "mov {3}, 0x5555555555555555",
+            "mov {2}, {0}",
+            "shl {2}, 1",
+            "not {2}",
+            "and {2}, {0}",
+            "mov {1}, {2}",
+            "and {1}, {3}",
+            "xor {2}, {1}",
+            "add {1}, {0}",
+            "add {2}, {0}",
+            "not {0}",
+            "and {1}, {0}",
+            "and {2}, {0}",
+            "xor {2}, {1}",
+            "and {2}, {3}",
+            "xor {1}, {2}",
+            "mov {0}, {1}",
+            inout(reg) out,
+            out(reg) _,
+            out(reg) _,
+            out(reg) _,
             options(pure, nomem, nostack),
         );
     }
@@ -91,48 +91,72 @@ pub(super) fn prefix_xor(mut x: u64) -> u64 {
 ///
 /// # Safety
 ///
-/// The current CPU must support PCLMULQDQ.
+/// The current CPU must support AVX and PCLMULQDQ.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
 pub(super) unsafe fn prefix_xor_clmul(x: u64) -> u64 {
-    use core::arch::x86_64::{
-        _mm_clmulepi64_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_set1_epi64x,
-    };
-    let value = _mm_cvtsi64_si128(x.cast_signed());
-    let prod = _mm_clmulepi64_si128(value, _mm_set1_epi64x(-1), 0x00);
-    _mm_cvtsi128_si64(prod).cast_unsigned()
+    let mut out = x;
+    // SAFETY: the caller guarantees AVX and PCLMULQDQ support; the operands
+    // are general XMM registers so the asm does not pin allocation around it.
+    unsafe {
+        core::arch::asm!(
+            "vmovq {1}, {0}",
+            "vpcmpeqd {2}, {2}, {2}",
+            "vpclmulqdq {1}, {1}, {2}, 0",
+            "vmovq {0}, {1}",
+            inout(reg) out,
+            out(xmm_reg) _,
+            out(xmm_reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
 }
 
 /// Quote parity mask: bit `i` is set when byte `i` is inside a string or is
-/// an opening quote, using carry-less multiply for the AVX-512 kernel.
+/// an opening quote, using carry-less multiply when the kernel has it.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) fn quote_parity(compress: bool, quotes: u64) -> u64 {
     if compress {
-        // SAFETY: callers reach this only with the AVX-512 classifier active.
+        // SAFETY: callers reach this only with an AVX level active.
         return unsafe { prefix_xor_clmul(quotes) };
     }
     prefix_xor(quotes)
+}
+
+/// Write `base + bit` for every set bit of `bits` at `dst` and return the
+/// number of entries written (its `bits.count_ones()`).
+///
+/// # Safety
+///
+/// `dst` must have room for every set bit of `bits` inside its allocation.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
+pub(super) unsafe fn write_bit_offsets(dst: *mut u32, base: usize, mut bits: u64) -> usize {
+    let mut out = 0_usize;
+    // SAFETY: the caller guarantees room for every set bit at `dst`.
+    unsafe {
+        while bits != 0 {
+            let at = base + bits.trailing_zeros() as usize;
+            dst.add(out).write(at as u32);
+            out += 1;
+            bits &= bits - 1;
+        }
+    }
+    out
 }
 
 /// Append `base + bit` for every set bit of `bits` to `index`. The caller has
 /// already reserved room for all set bits.
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
-pub(super) fn push_bit_offsets(index: &mut Vec<u32>, base: usize, mut bits: u64) {
-    let mut out = index.len();
-    let ptr = index.as_mut_ptr();
+pub(super) fn push_bit_offsets(index: &mut Vec<u32>, base: usize, bits: u64) {
+    let out = index.len();
     // SAFETY: the caller's reserve covers every set bit written here.
-    unsafe {
-        while bits != 0 {
-            let at = base + bits.trailing_zeros() as usize;
-            ptr.add(out).write(at as u32);
-            out += 1;
-            bits &= bits - 1;
-        }
-        index.set_len(out);
-    }
+    let count = unsafe { write_bit_offsets(index.as_mut_ptr().add(out), base, bits) };
+    // SAFETY: `count` entries were written from `out` within the reserve.
+    unsafe { index.set_len(out + count) };
 }
 
 /// Lane offsets for the AVX-512 byte-compress path: byte `k` holds `k`.
@@ -155,24 +179,24 @@ const fn build_lane_bytes() -> AlignedLaneBytes {
 #[cfg(target_arch = "x86_64")]
 static LANE_BYTES: AlignedLaneBytes = build_lane_bytes();
 
-/// Append `base + bit` for every set bit of `bits` using one `vpcompressb`
-/// and up to four 16-lane widened stores, as many chunks as the set-bit count
-/// needs. The caller's batch reserve keeps 64 entries ahead, so each 16-lane
-/// chunk store stays inside the allocation and only `bits.count_ones()`
-/// entries are committed.
+/// Write `base + bit` for every set bit of `bits` starting at `dst` using
+/// one `vpcompressb` and up to four 16-lane widened stores, as many chunks as
+/// the set-bit count needs. Returns the number of entries written (its
+/// `bits.count_ones()`).
 ///
 /// # Safety
 ///
-/// The current CPU must support AVX-512BW, AVX-512F and AVX-512VBMI2.
+/// The current CPU must support AVX-512BW, AVX-512F and AVX-512VBMI2, and
+/// `dst` must have room for 64 `u32` entries.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
 #[target_feature(enable = "avx512bw,avx512f,avx512vbmi2")]
-pub(super) unsafe fn push_bit_offsets_compress_avx512(
-    index: &mut Vec<u32>,
+pub(super) unsafe fn write_bit_offsets_compress_avx512(
+    dst: *mut u32,
     base: usize,
     bits: u64,
-) {
+) -> usize {
     use core::arch::x86_64::{
         _mm512_add_epi32, _mm512_castsi512_si128, _mm512_cvtepu8_epi32, _mm512_extracti32x4_epi32,
         _mm512_load_si512, _mm512_maskz_compress_epi8, _mm512_set1_epi32, _mm512_storeu_si512,
@@ -181,52 +205,77 @@ pub(super) unsafe fn push_bit_offsets_compress_avx512(
     let lanes = unsafe { _mm512_load_si512(LANE_BYTES.0.as_ptr().cast()) };
     let packed = _mm512_maskz_compress_epi8(bits, lanes);
     let base = _mm512_set1_epi32((base as u32).cast_signed());
-    let out = index.len();
-    let ptr = index.as_mut_ptr();
-    // SAFETY: the batch reserve covers 64 u32 entries from `out`; each stored
+    // SAFETY: the caller guarantees room for 64 u32 entries at `dst`; each
     // 16-lane chunk holds the offsets of the next 16 set bits.
     unsafe {
         let v0 = _mm512_add_epi32(_mm512_cvtepu8_epi32(_mm512_castsi512_si128(packed)), base);
-        _mm512_storeu_si512(ptr.add(out).cast(), v0);
+        _mm512_storeu_si512(dst.cast(), v0);
         if count > 16 {
             let v1 = _mm512_add_epi32(
                 _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(packed)),
                 base,
             );
-            _mm512_storeu_si512(ptr.add(out + 16).cast(), v1);
+            _mm512_storeu_si512(dst.add(16).cast(), v1);
             if count > 32 {
                 let v2 = _mm512_add_epi32(
                     _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<2>(packed)),
                     base,
                 );
-                _mm512_storeu_si512(ptr.add(out + 32).cast(), v2);
+                _mm512_storeu_si512(dst.add(32).cast(), v2);
                 if count > 48 {
                     let v3 = _mm512_add_epi32(
                         _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<3>(packed)),
                         base,
                     );
-                    _mm512_storeu_si512(ptr.add(out + 48).cast(), v3);
+                    _mm512_storeu_si512(dst.add(48).cast(), v3);
                 }
             }
         }
-        index.set_len(out + count);
     }
+    count
 }
 
-/// Append `base + bit` for every set bit of `bits` using the AVX-512
-/// byte-compress path. The caller's batch reserve keeps 64 entries ahead,
-/// so every widened chunk store stays inside the allocation.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
+/// Append `base + bit` for every set bit of `bits` to `index` using the
+/// AVX-512 byte-compress path. The caller's batch reserve keeps 64 entries
+/// ahead, so every widened chunk store stays inside the allocation.
+///
+/// # Safety
+///
+/// The current CPU must support AVX-512BW, AVX-512F and AVX-512VBMI2.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[inline]
 #[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
-pub(super) fn push_bit_offsets_compress<S: Simd>(
-    _simd: S,
+#[target_feature(enable = "avx512bw,avx512f,avx512vbmi2")]
+pub(super) unsafe fn push_bit_offsets_compress_avx512(
     index: &mut Vec<u32>,
     base: usize,
     bits: u64,
 ) {
-    // SAFETY: callers reach this only with the AVX-512 classifier active.
-    unsafe {
-        push_bit_offsets_compress_avx512(index, base, bits);
-    }
+    let out = index.len();
+    let count =
+        unsafe { write_bit_offsets_compress_avx512(index.as_mut_ptr().add(out), base, bits) };
+    // SAFETY: the caller's reserve covers `count` entries from `out`.
+    unsafe { index.set_len(out + count) };
+}
+
+/// Write `base + bit` for every set bit of `bits` at `dst` using the
+/// AVX-512 byte-compress path and return the number of entries written.
+/// The caller's batch reserve keeps 64 entries ahead at `dst`.
+///
+/// # Safety
+///
+/// The current CPU must support AVX-512BW, AVX-512F and AVX-512VBMI2, and
+/// `dst` must have room for 64 entries inside the index allocation.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
+pub(super) unsafe fn write_bit_offsets_compress<S: Simd>(
+    _simd: S,
+    dst: *mut u32,
+    base: usize,
+    bits: u64,
+) -> usize {
+    // SAFETY: callers reach this only with the AVX-512 classifier active and
+    // guarantee room at `dst`.
+    unsafe { write_bit_offsets_compress_avx512(dst, base, bits) }
 }

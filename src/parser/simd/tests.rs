@@ -6,16 +6,18 @@ use fearless_simd::Neon;
 use fearless_simd::{Avx2, Sse2, Sse4_2};
 use fearless_simd::{Level, Simd, dispatch};
 
+#[cfg(target_arch = "x86_64")]
+use super::{
+    bits::{
+        block_escaped_mask, prefix_xor_clmul, push_bit_offsets, push_bit_offsets_compress_avx512,
+    },
+    classify::{build_avx512_lut, classify_avx512_block},
+};
 use super::{
     bits::{odd_backslash_ends, prefix_xor},
     build_index,
     classify::{classifier, classify_with, string_masks},
     scan_simd,
-};
-#[cfg(target_arch = "x86_64")]
-use super::{
-    bits::{prefix_xor_clmul, push_bit_offsets, push_bit_offsets_compress_avx512},
-    classify::{build_avx512_lut, classify_avx512_block},
 };
 use crate::{
     Error, ErrorKind, Result,
@@ -500,7 +502,7 @@ fn avx512_lut_matches_scalar_classes() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn prefix_xor_clmul_matches_scalar() {
-    if !std::is_x86_feature_detected!("pclmulqdq") {
+    if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("pclmulqdq") {
         return;
     }
     for mask in [
@@ -804,6 +806,22 @@ fn expected_escaped(bs: u64, prev_odd: bool) -> u64 {
         }
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn block_escaped_mask_matches_run_parity() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..2000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        assert_eq!(
+            block_escaped_mask(state),
+            odd_backslash_ends(state, false),
+            "bs {state:#018x}"
+        );
+    }
 }
 
 #[test]

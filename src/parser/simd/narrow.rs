@@ -3,7 +3,9 @@
 use fearless_simd::Simd;
 
 use super::{
-    bits::{BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, prefix_xor, push_bit_offsets},
+    bits::{
+        BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, prefix_xor, prefix_xor_clmul, push_bit_offsets,
+    },
     classify::{classifier, classify_with, string_masks},
     strings::skip_string_simd,
 };
@@ -32,6 +34,13 @@ pub(super) fn scan_narrow<S: Simd>(
     // the byte at `pos` continues a token run instead of starting one.
     let mut in_token = 0_u64;
     let classifier = classifier(simd);
+    // Prefer the carry-less multiply on CPUs that have AVX and PCLMULQDQ;
+    // the scalar chain covers earlier x86 levels and other architectures.
+    #[cfg(target_arch = "x86_64")]
+    let pclmul = std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("pclmulqdq");
+    #[cfg(not(target_arch = "x86_64"))]
+    let pclmul = false;
     while pos + 64 <= len {
         let blocks = ((len - pos) / 64).min(INDEX_RESERVE_BLOCKS);
         let limit = pos + blocks * 64;
@@ -92,7 +101,13 @@ pub(super) fn scan_narrow<S: Simd>(
                 }
             }
             if rare_count >= BATCH_MIN_QUOTES as usize {
-                let parity = prefix_xor(quotes);
+                let parity = if pclmul {
+                    // SAFETY: the feature check above proved AVX and
+                    // PCLMULQDQ.
+                    unsafe { prefix_xor_clmul(quotes) }
+                } else {
+                    prefix_xor(quotes)
+                };
                 let inside = parity & !quotes;
                 if (rare & !quotes & !parity) == 0 && (dirty & inside) == 0 {
                     // Every string in the block is clean and closed inside it,

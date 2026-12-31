@@ -4,8 +4,8 @@ use fearless_simd::Simd;
 
 use super::{
     bits::{
-        BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, block_escaped_mask, push_bit_offsets,
-        push_bit_offsets_compress, quote_parity,
+        BATCH_MIN_QUOTES, INDEX_RESERVE_BLOCKS, block_escaped_mask, push_bit_offsets, quote_parity,
+        write_bit_offsets_compress,
     },
     classify::{backslash_mask, classifier, classify_avx512_block, string_masks},
     strings::skip_string_simd,
@@ -15,9 +15,9 @@ use crate::{
     parser::stage1::{Span, scan_scalar},
 };
 
-/// AVX-512 block scan: 64-byte blocks with the clean fast paths in a hot
-/// inner loop and dirty batches/walk handling outside it. `dispatch!`
-/// monomorphizes this inside a feature-enabled closure.
+/// AVX-512 block scan: 64-byte blocks with the clean and escape-aware dirty
+/// batch fast paths in a hot inner loop and the general walk outside it.
+/// `dispatch!` monomorphizes this inside a feature-enabled closure.
 #[allow(clippy::cast_possible_truncation)] // guarded by check_input_len
 #[allow(clippy::too_many_lines)]
 #[inline(always)]
@@ -39,11 +39,12 @@ pub(super) fn scan_wide<S: Simd>(
         let blocks = ((len - pos) / 64).min(INDEX_RESERVE_BLOCKS);
         let limit = pos + blocks * 64;
         index.reserve(blocks * 64);
+        let mut out_ptr = index.as_mut_ptr();
+        let mut out_len = index.len();
         loop {
-            // Blocks that fall off the clean fast paths leave the hot loop;
-            // the slow section recomputes their state so the hot loop carries
-            // no masks across the break, keeping walk and dirty-batch code out
-            // of its register allocation.
+            // Blocks that need the general walk leave the hot loop; the slow
+            // section recomputes their state so the hot loop carries no masks
+            // across the break.
             let state = 'hot: {
                 while pos + 64 <= limit {
                     let (first, tok, special) = classify_avx512_block(bytes, pos);
@@ -52,7 +53,9 @@ pub(super) fn scan_wide<S: Simd>(
                     if rare == 0 {
                         in_token = tok >> 63;
                         if emit != 0 {
-                            push_bit_offsets_compress(simd, index, pos, emit);
+                            out_len += unsafe {
+                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, emit)
+                            };
                         }
                         pos += 64;
                         continue;
@@ -78,7 +81,9 @@ pub(super) fn scan_wide<S: Simd>(
                         let inside = close_mask - open_mask;
                         if bp == b'"' && bq == b'"' && dirty & inside == 0 {
                             let out = (emit & !inside) | open_mask;
-                            push_bit_offsets_compress(simd, index, pos, out);
+                            out_len += unsafe {
+                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, out)
+                            };
                             spans.push(Span {
                                 open: p as u32,
                                 close: q as u32,
@@ -97,7 +102,14 @@ pub(super) fn scan_wide<S: Simd>(
                             let closers = quotes & !parity;
                             emit = (emit & !inside) | opens;
                             if emit != 0 {
-                                push_bit_offsets_compress(simd, index, pos, emit);
+                                out_len += unsafe {
+                                    write_bit_offsets_compress(
+                                        simd,
+                                        out_ptr.add(out_len),
+                                        pos,
+                                        emit,
+                                    )
+                                };
                             }
                             let count = closers.count_ones() as usize;
                             spans.reserve(count);
@@ -123,7 +135,13 @@ pub(super) fn scan_wide<S: Simd>(
                             unsafe { spans.set_len(sp_len) };
                             if parity >> 63 != 0 {
                                 let p = pos + o.trailing_zeros() as usize;
-                                let (jump, clean) = skip_string_simd(simd, bytes, p)?;
+                                let (jump, clean) = match skip_string_simd(simd, bytes, p) {
+                                    Ok(result) => result,
+                                    Err(err) => {
+                                        unsafe { index.set_len(out_len) };
+                                        return Err(err);
+                                    },
+                                };
                                 let span = Span {
                                     open: p as u32,
                                     close: (jump - 1) as u32,
@@ -141,6 +159,93 @@ pub(super) fn scan_wide<S: Simd>(
                             pos += 64;
                             continue;
                         }
+                        if (rare & !quotes & !parity) == 0 && dirty & inside != 0 {
+                            // Escape-aware dirty batch: escaped quotes do not delimit,
+                            // and each paired span is clean or dirty depending on
+                            // whether a backslash or raw control byte lies between its
+                            // delimiters. A backslash outside the string ranges keeps
+                            // the walk for invalid delimiter state.
+                            let bs = backslash_mask(&classifier, bytes, pos);
+                            let real = quotes & !block_escaped_mask(bs);
+                            let parity = quote_parity(true, real);
+                            let inside = parity & !real;
+                            if (rare & !quotes & !parity) == 0 && (bs & !inside) == 0 {
+                                let opens = real & parity;
+                                let closers = real & !parity;
+                                emit = (emit & !inside) | opens;
+                                if emit != 0 {
+                                    out_len += unsafe {
+                                        write_bit_offsets_compress(
+                                            simd,
+                                            out_ptr.add(out_len),
+                                            pos,
+                                            emit,
+                                        )
+                                    };
+                                }
+                                let count = closers.count_ones() as usize;
+                                spans.reserve(count);
+                                dirty_spans.reserve(count);
+                                let mut sp_len = spans.len();
+                                let mut dirty_len = dirty_spans.len();
+                                let sp_ptr = spans.as_mut_ptr();
+                                let dirty_ptr = dirty_spans.as_mut_ptr();
+                                let mut o = opens;
+                                let mut c = closers;
+                                while c != 0 {
+                                    let open = o.trailing_zeros() as usize;
+                                    let close = c.trailing_zeros() as usize;
+                                    let between = (!0_u64 << open) & (!0_u64 >> (63 - close));
+                                    let span = Span {
+                                        open: (pos + open) as u32,
+                                        close: (pos + close) as u32,
+                                    };
+                                    // SAFETY: both vectors reserved `count` slots and
+                                    // fewer than `count` pairs have been written.
+                                    unsafe {
+                                        if dirty & between == 0 {
+                                            sp_ptr.add(sp_len).write(span);
+                                            sp_len += 1;
+                                        } else {
+                                            dirty_ptr.add(dirty_len).write(span);
+                                            dirty_len += 1;
+                                        }
+                                    }
+                                    o &= o - 1;
+                                    c &= c - 1;
+                                }
+                                // SAFETY: every written slot below each cursor is a Span.
+                                unsafe {
+                                    spans.set_len(sp_len);
+                                    dirty_spans.set_len(dirty_len);
+                                }
+                                if parity >> 63 != 0 {
+                                    let p = pos + o.trailing_zeros() as usize;
+                                    let (jump, clean) = match skip_string_simd(simd, bytes, p) {
+                                        Ok(result) => result,
+                                        Err(err) => {
+                                            unsafe { index.set_len(out_len) };
+                                            return Err(err);
+                                        },
+                                    };
+                                    let span = Span {
+                                        open: p as u32,
+                                        close: (jump - 1) as u32,
+                                    };
+                                    if clean {
+                                        spans.push(span);
+                                    } else {
+                                        dirty_spans.push(span);
+                                    }
+                                    in_token = 0;
+                                    pos = jump;
+                                    continue;
+                                }
+                                in_token = tok >> 63;
+                                pos += 64;
+                                continue;
+                            }
+                        }
                         break 'hot Some(());
                     }
                     if rare_count == 1 {
@@ -154,15 +259,31 @@ pub(super) fn scan_wide<S: Simd>(
                         if b != b'"' {
                             let prefix = emit & (open_bit - 1);
                             if prefix != 0 {
-                                push_bit_offsets_compress(simd, index, pos, prefix);
+                                out_len += unsafe {
+                                    write_bit_offsets_compress(
+                                        simd,
+                                        out_ptr.add(out_len),
+                                        pos,
+                                        prefix,
+                                    )
+                                };
                             }
+                            unsafe { index.set_len(out_len) };
                             return Err(Error::syntax("unexpected character", bytes, p));
                         }
                         let out = (emit & (open_bit - 1)) | open_bit;
                         if out != 0 {
-                            push_bit_offsets_compress(simd, index, pos, out);
+                            out_len += unsafe {
+                                write_bit_offsets_compress(simd, out_ptr.add(out_len), pos, out)
+                            };
                         }
-                        let (jump, clean) = skip_string_simd(simd, bytes, p)?;
+                        let (jump, clean) = match skip_string_simd(simd, bytes, p) {
+                            Ok(result) => result,
+                            Err(err) => {
+                                unsafe { index.set_len(out_len) };
+                                return Err(err);
+                            },
+                        };
                         let span = Span {
                             open: p as u32,
                             close: (jump - 1) as u32,
@@ -180,6 +301,10 @@ pub(super) fn scan_wide<S: Simd>(
                 }
                 None
             };
+            // The batch reserve keeps index writes in place across the hot
+            // loop; commit the raw cursor before the slow section or the next
+            // batch observes the vector length.
+            unsafe { index.set_len(out_len) };
             if state.is_none() {
                 break;
             }
@@ -190,92 +315,12 @@ pub(super) fn scan_wide<S: Simd>(
             let mut emit = special | (tok & !(tok << 1) & !in_token);
             let mut rare = first;
             let rare_count = rare.count_ones() as usize;
-            let (dirty, quotes) = if rare_count >= BATCH_MIN_QUOTES as usize {
-                string_masks::<_, true>(&classifier, bytes, pos)
-            } else if rare_count == 2 {
-                (string_masks::<_, false>(&classifier, bytes, pos).0, 0)
+            let dirty = if rare_count >= 2 {
+                string_masks::<_, false>(&classifier, bytes, pos).0
             } else {
-                (0, 0)
+                0
             };
             let block_end = pos + 64;
-            if rare_count >= BATCH_MIN_QUOTES as usize {
-                let parity = quote_parity(true, quotes);
-                let inside = parity & !quotes;
-                if (rare & !quotes & !parity) == 0 && dirty & inside != 0 {
-                    // Escape-aware dirty batch: escaped quotes do not delimit,
-                    // and each paired span is clean or dirty depending on
-                    // whether a backslash or raw control byte lies between its
-                    // delimiters. A backslash outside the string ranges keeps
-                    // the walk for invalid delimiter state.
-                    let bs = backslash_mask(&classifier, bytes, pos);
-                    let real = quotes & !block_escaped_mask(bs);
-                    let parity = quote_parity(true, real);
-                    let inside = parity & !real;
-                    if (rare & !quotes & !parity) == 0 && (bs & !inside) == 0 {
-                        let opens = real & parity;
-                        let closers = real & !parity;
-                        emit = (emit & !inside) | opens;
-                        if emit != 0 {
-                            push_bit_offsets_compress(simd, index, pos, emit);
-                        }
-                        let count = closers.count_ones() as usize;
-                        spans.reserve(count);
-                        dirty_spans.reserve(count);
-                        let mut sp_len = spans.len();
-                        let mut dirty_len = dirty_spans.len();
-                        let sp_ptr = spans.as_mut_ptr();
-                        let dirty_ptr = dirty_spans.as_mut_ptr();
-                        let mut o = opens;
-                        let mut c = closers;
-                        while c != 0 {
-                            let open = o.trailing_zeros() as usize;
-                            let close = c.trailing_zeros() as usize;
-                            let between = (!0_u64 << open) & (!0_u64 >> (63 - close));
-                            let span = Span {
-                                open: (pos + open) as u32,
-                                close: (pos + close) as u32,
-                            };
-                            // SAFETY: both vectors reserved `count` slots and
-                            // fewer than `count` pairs have been written.
-                            unsafe {
-                                if dirty & between == 0 {
-                                    sp_ptr.add(sp_len).write(span);
-                                    sp_len += 1;
-                                } else {
-                                    dirty_ptr.add(dirty_len).write(span);
-                                    dirty_len += 1;
-                                }
-                            }
-                            o &= o - 1;
-                            c &= c - 1;
-                        }
-                        // SAFETY: every written slot below each cursor is a Span.
-                        unsafe {
-                            spans.set_len(sp_len);
-                            dirty_spans.set_len(dirty_len);
-                        }
-                        if parity >> 63 != 0 {
-                            let p = pos + o.trailing_zeros() as usize;
-                            let (jump, clean) = skip_string_simd(simd, bytes, p)?;
-                            let span = Span {
-                                open: p as u32,
-                                close: (jump - 1) as u32,
-                            };
-                            if clean {
-                                spans.push(span);
-                            } else {
-                                dirty_spans.push(span);
-                            }
-                            in_token = 0;
-                            pos = jump;
-                            continue;
-                        }
-                        in_token = tok >> 63;
-                        pos = block_end;
-                        continue;
-                    }
-                }
-            }
             // The batch reserve covers every entry emitted in this block: each
             // emitted byte contributes at most one index entry, and each string
             // closes at most one span pair. The burst writes below never
@@ -357,6 +402,8 @@ pub(super) fn scan_wide<S: Simd>(
                 false
             };
             if jumped {
+                out_len = index.len();
+                out_ptr = index.as_mut_ptr();
                 continue;
             }
             // SAFETY: `index_len <= index.len()` and the reserve above keeps 64
@@ -368,6 +415,8 @@ pub(super) fn scan_wide<S: Simd>(
             }
             in_token = tok >> 63;
             pos = block_end;
+            out_len = index.len();
+            out_ptr = index.as_mut_ptr();
         }
     }
     // Finish the partial trailing block scalar, carrying the token-run state.

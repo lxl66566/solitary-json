@@ -18,20 +18,6 @@ const FLAT_ARRAY_MAX_ELEMENTS: usize = 8;
 #[allow(clippy::inline_always)] // folded into the flat-array run loop
 fn scan_flat_scalar_array(bytes: &[u8], index: &[u32], start: usize) -> Option<(usize, usize)> {
     let len = index.len();
-    // Two-element scalar arrays (coordinate pairs) skip the counted loop setup.
-    if len - start >= 4 {
-        // SAFETY: `start + 3 < index.len()`; stage 1 emits offsets inside
-        // `bytes`.
-        let first = unsafe { *index.get_unchecked(start) };
-        let second = unsafe { *index.get_unchecked(start + 2) };
-        if is_token_entry(unsafe { *bytes.get_unchecked(first as usize) })
-            && is_token_entry(unsafe { *bytes.get_unchecked(second as usize) })
-            && unsafe { *bytes.get_unchecked(*index.get_unchecked(start + 1) as usize) } == b','
-            && unsafe { *bytes.get_unchecked(*index.get_unchecked(start + 3) as usize) } == b']'
-        {
-            return Some((start + 4, 2));
-        }
-    }
     let mut p = start;
     let mut count = 0_usize;
     loop {
@@ -108,24 +94,105 @@ pub(super) fn try_parse_flat_scalar_run<'a>(
     index: &[u32],
 ) -> Result<bool> {
     let mut progressed = false;
-    let mut start = *idx;
-    while let Some((end, count)) = scan_flat_scalar_array(bytes, index, start) {
+    let len = index.len();
+    let mut cur = *idx;
+    let mut start = cur;
+    let mut arr_state = *state;
+    loop {
+        // Two-element scalar arrays (coordinate pairs) skip the counted
+        // scan/parse split and consume the parent separator directly.
+        if start + 4 <= len {
+            // SAFETY: `start + 3 < len`; stage 1 emits offsets inside `bytes`.
+            let (first_off, second_off, first_b, second_b, comma_b, close_b) = unsafe {
+                let first_off = *index.get_unchecked(start) as usize;
+                let second_off = *index.get_unchecked(start + 2) as usize;
+                (
+                    first_off,
+                    second_off,
+                    *bytes.get_unchecked(first_off),
+                    *bytes.get_unchecked(second_off),
+                    *bytes.get_unchecked(*index.get_unchecked(start + 1) as usize),
+                    *bytes.get_unchecked(*index.get_unchecked(start + 3) as usize),
+                )
+            };
+            if comma_b == b','
+                && close_b == b']'
+                && is_token_entry(first_b)
+                && is_token_entry(second_b)
+            {
+                let first = parse_token_at_byte(bytes, first_off, first_b)?;
+                let second = parse_token_at_byte(bytes, second_off, second_b)?;
+                let mut leaf: Vec<Value<'a>> = Vec::with_capacity(2);
+                let ptr = leaf.as_mut_ptr();
+                // SAFETY: `leaf` has capacity 2 and both slots are
+                // uninitialized; publishing length 2 moves both values in.
+                unsafe {
+                    ptr.write(first);
+                    ptr.add(1).write(second);
+                    leaf.set_len(2);
+                }
+                cur = start + 4;
+                push_array_item(items, Value::Array(leaf));
+                progressed = true;
+                if cur + 2 <= len {
+                    // SAFETY: `cur + 1 < len`; both entries exist and stage 1
+                    // emits offsets inside `bytes`.
+                    let (delim, open) =
+                        unsafe { (*index.get_unchecked(cur), *index.get_unchecked(cur + 1)) };
+                    if unsafe { *bytes.get_unchecked(delim as usize) } == b',' {
+                        arr_state = ArrState::Value;
+                        cur += 1;
+                        if unsafe { *bytes.get_unchecked(open as usize) } == b'[' {
+                            start = cur + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    arr_state = ArrState::CommaOrClose;
+                    break;
+                }
+                let Some(&delim) = index.get(cur) else {
+                    arr_state = ArrState::CommaOrClose;
+                    break;
+                };
+                // SAFETY: stage 1 emits offsets inside `bytes`.
+                if unsafe { *bytes.get_unchecked(delim as usize) } != b',' {
+                    arr_state = ArrState::CommaOrClose;
+                    break;
+                }
+                cur += 1;
+                arr_state = ArrState::Value;
+                break;
+            }
+        }
+        let Some((end, count)) = scan_flat_scalar_array(bytes, index, start) else {
+            break;
+        };
         let leaf = parse_flat_scalar_leaf(bytes, index, start, count)?;
-        *idx = end;
-        array_push_after(items, state, Value::Array(leaf), bytes, index, idx);
+        cur = end;
+        array_push_after(
+            items,
+            &mut arr_state,
+            Value::Array(leaf),
+            bytes,
+            index,
+            &mut cur,
+        );
         progressed = true;
-        if *state != ArrState::Value {
+        if arr_state != ArrState::Value {
             break;
         }
-        let Some(&open) = index.get(*idx) else {
+        let Some(&open) = index.get(cur) else {
             break;
         };
         // SAFETY: stage 1 emits offsets inside `bytes`.
         if unsafe { *bytes.get_unchecked(open as usize) } != b'[' {
             break;
         }
-        start = *idx + 1;
+        start = cur + 1;
     }
+    *idx = cur;
+    *state = arr_state;
     Ok(progressed)
 }
 

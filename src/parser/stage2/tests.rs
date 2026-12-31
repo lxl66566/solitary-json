@@ -226,6 +226,50 @@ fn array_growth_boundaries_preserve_elements() {
 }
 
 #[test]
+fn flat_scalar_pair_run_and_fallbacks() {
+    let value = ok(r#"[[1, 2], [3, 4], 5, [6, 7, 8], [-1, 2.5], ["a", "b"], [true, null]]"#);
+    let items = value.as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0], Value::Array(vec![Value::U64(1), Value::U64(2)]));
+    assert_eq!(items[1], Value::Array(vec![Value::U64(3), Value::U64(4)]));
+    assert_eq!(items[2], Value::U64(5));
+    assert_eq!(
+        items[3],
+        Value::Array(vec![Value::U64(6), Value::U64(7), Value::U64(8)])
+    );
+    assert_eq!(
+        items[4],
+        Value::Array(vec![Value::I64(-1), Value::F64(2.5)])
+    );
+    assert_eq!(
+        items[5].as_str(),
+        None,
+        "string arrays must take the generic walk"
+    );
+    assert_eq!(items[5][0], Value::Str("a".into()));
+    assert_eq!(items[5][1], Value::Str("b".into()));
+    assert_eq!(items[6], Value::Array(vec![Value::Bool(true), Value::Null]));
+
+    for (src, message, offset) in [
+        ("[[1, 2],]", "expected value", 8),
+        ("[[1, 2] [3, 4]]", "expected ',' or ']'", 8),
+        ("[[1, 2], [3,]]", "expected value", 12),
+        ("[[1, 2], [3 4]]", "expected ',' or ']'", 12),
+    ] {
+        let e = err(src);
+        match e.kind() {
+            ErrorKind::Syntax(actual) => assert_eq!(&**actual, message, "{src}"),
+            other => panic!("{src}: expected syntax error, got {other:?}"),
+        }
+        assert_eq!(e.offset(), offset, "{src}");
+    }
+    let truncated = "[[1, 2], [3, 4";
+    let e = err(truncated);
+    assert_eq!(e.kind(), &ErrorKind::UnexpectedEof);
+    assert_eq!(e.offset(), truncated.len());
+}
+
+#[test]
 fn structural_error_messages_and_offsets() {
     let cases = [
         (r#"{"a"}"#, "expected ':'", 4),

@@ -795,6 +795,18 @@ fn drop_array(items: &mut Vec<Value<'_>>) {
     let ptr = items.as_mut_ptr();
     let len = items.len();
     let capacity = items.capacity();
+    if len == 2 {
+        // Coordinate pairs and other two-element arrays skip the counted
+        // loop.
+        // SAFETY: `len == 2` means both slots are initialized and live until
+        // the buffer is freed below.
+        unsafe {
+            drop_slot_in_place(&mut *ptr);
+            drop_slot_in_place(&mut *ptr.add(1));
+            dealloc_slice(ptr, capacity);
+        }
+        return;
+    }
     for i in 0..len {
         // SAFETY: `i < len` and the buffer stays allocated until after the
         // loop.

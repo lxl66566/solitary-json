@@ -482,21 +482,39 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
         return Err(invalid(bytes, offset));
     }
     let first = unsafe { *bytes.get_unchecked(i) };
-    if first.wrapping_sub(b'0') > 9 {
+    let first_digit = u64::from(first.wrapping_sub(b'0'));
+    if first_digit > 9 {
         return Err(invalid(bytes, offset));
     }
 
     let mut acc = 0_u64;
     let mut overflow = false;
     let mut digits = 0_usize;
-    if first == b'0' {
+    let mut fast_dot = false;
+    if first_digit == 0 {
         i += 1;
         // A leading zero may not be followed by another digit (`01`, `00`).
         if i < len && unsafe { *bytes.get_unchecked(i) }.is_ascii_digit() {
             return Err(invalid(bytes, offset));
         }
+    } else if i + 19 <= len {
+        // Two-digit integer parts before a fraction skip the SWAR run scan;
+        // the bound also guarantees the fraction window fits after the dot.
+        if unsafe { *bytes.get_unchecked(i + 2) } == b'.' {
+            let d1 = unsafe { *bytes.get_unchecked(i + 1) }.wrapping_sub(b'0');
+            if d1 <= 9 {
+                acc = first_digit * 10 + u64::from(d1);
+                digits = 2;
+                i += 2;
+                fast_dot = true;
+            } else {
+                i = consume_leading_digits(bytes, i, &mut acc, &mut overflow, &mut digits);
+            }
+        } else {
+            i = consume_leading_digits(bytes, i, &mut acc, &mut overflow, &mut digits);
+        }
     } else {
-        i = consume_leading_digits(bytes, i, &mut acc, &mut overflow, &mut digits);
+        i = consume_digits_chunk_or_general(bytes, i, &mut acc, &mut overflow, &mut digits);
     }
 
     if i < len && unsafe { *bytes.get_unchecked(i) } == b'.' {
@@ -504,7 +522,8 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
         let frac_start = i;
         // Fewer than four integer digits cannot have set `overflow`, so the
         // 16-byte fraction window can accumulate straight into `acc`.
-        if digits <= 3 && frac_start + 16 <= len {
+        // The two-digit fast path already checked `digits <= 3` and the window bound.
+        if fast_dot || (digits <= 3 && frac_start + 16 <= len) {
             // SAFETY: the window check covers both unaligned reads.
             let ptr = unsafe { bytes.as_ptr().add(frac_start).cast::<u64>() };
             let w0 = u64::from_le(unsafe { ptr.read_unaligned() });
@@ -531,15 +550,25 @@ fn scan_impl<S: NumberSink>(mut sink: S, bytes: &[u8], offset: usize) -> Result<
             let w1 = u64::from_le(unsafe { ptr.add(1).read_unaligned() });
             let m1 = non_digit_mask(w1);
             if m1 != 0 {
-                let n = (m1.trailing_zeros() / 8) as usize;
                 let v0 = u64::from(parse_eight_digits(w0));
-                let frac_len = if n == 7 {
+                // A full 15-digit fraction is the only case where the last
+                // byte of the window is the first non-digit; it also keeps the
+                // exponent constant so conversion specializes on `10^-15`.
+                if m1 == 1 << 63 {
                     let v1 = u64::from(combine_eight_digits(
                         w1.wrapping_sub(0x3030_3030_3030_3030) << 8,
                     ));
                     acc = (acc * 100_000_000 + v0) * 10_000_000 + v1;
-                    15
-                } else if n == 0 {
+                    i = frac_start + 15;
+                    if is_token_byte(unsafe { *bytes.get_unchecked(i) }) {
+                        let (parts, end) =
+                            finish_scanned_float_token(bytes, offset, i, acc, false, -15, neg)?;
+                        return sink.float_parts(bytes, offset, parts, end);
+                    }
+                    return Ok(sink.exact_fraction(acc, 15, neg, i));
+                }
+                let n = (m1.trailing_zeros() / 8) as usize;
+                let frac_len = if n == 0 {
                     acc = acc * 100_000_000 + v0;
                     8
                 } else {
@@ -743,44 +772,41 @@ fn consume_leading_digits(
     overflow: &mut bool,
     digits: &mut usize,
 ) -> usize {
-    let len = bytes.len();
-    if i + 16 <= len {
-        // SAFETY: `i + 16 <= len`.
-        let ptr = unsafe { bytes.as_ptr().add(i).cast::<u64>() };
-        let w0 = u64::from_le(unsafe { ptr.read_unaligned() });
-        let m0 = non_digit_mask(w0);
-        if m0 != 0 {
-            // The first byte is a non-zero digit, so the run ends at `1..=7`.
-            let n = (m0.trailing_zeros() / 8) as usize;
-            debug_assert!(n > 0);
-            *acc = value_of_digits(w0, n);
-            *digits = n;
-            return i + n;
+    // SAFETY: the caller checked `i + 19 <= bytes.len()`.
+    let ptr = unsafe { bytes.as_ptr().add(i).cast::<u64>() };
+    let w0 = u64::from_le(unsafe { ptr.read_unaligned() });
+    let m0 = non_digit_mask(w0);
+    if m0 != 0 {
+        // The first byte is a non-zero digit, so the run ends at `1..=7`.
+        let n = (m0.trailing_zeros() / 8) as usize;
+        debug_assert!(n > 0);
+        *acc = value_of_digits(w0, n);
+        *digits = n;
+        return i + n;
+    }
+    let w1 = u64::from_le(unsafe { ptr.add(1).read_unaligned() });
+    let m1 = non_digit_mask(w1);
+    if m1 != 0 {
+        let eight = u64::from(parse_eight_digits(w0));
+        // A single trailing digit after the first eight skips the power
+        // lookup, trailing-zero scan, and digit extraction; the low byte of
+        // `w1` is that digit.
+        if m1 & 0xffff == 0x8000 {
+            *acc = eight * 10 + ((w1 & 0xff) - u64::from(b'0'));
+            *digits = 9;
+            return i + 9;
         }
-        let w1 = u64::from_le(unsafe { ptr.add(1).read_unaligned() });
-        let m1 = non_digit_mask(w1);
-        if m1 != 0 {
-            let n = (m1.trailing_zeros() / 8) as usize;
-            let eight = u64::from(parse_eight_digits(w0));
-            if n == 0 {
-                *acc = eight;
-                *digits = 8;
-                return i + 8;
-            }
-            if n == 1 {
-                // A single trailing digit after the first eight skips the
-                // power lookup and digit extraction; the low byte of `w1`
-                // is that digit.
-                *acc = eight * 10 + ((w1 & 0xff) - u64::from(b'0'));
-                *digits = 9;
-                return i + 9;
-            }
-            // SAFETY: `n` is in `2..=7`, inside `POW10_U64`.
-            let pow = unsafe { *POW10_U64.get_unchecked(n) };
-            *acc = eight * pow + value_of_digits(w1, n);
-            *digits = 8 + n;
-            return i + 8 + n;
+        let n = (m1.trailing_zeros() / 8) as usize;
+        if n == 0 {
+            *acc = eight;
+            *digits = 8;
+            return i + 8;
         }
+        // SAFETY: `n` is in `2..=7`, inside `POW10_U64`.
+        let pow = unsafe { *POW10_U64.get_unchecked(n) };
+        *acc = eight * pow + value_of_digits(w1, n);
+        *digits = 8 + n;
+        return i + 8 + n;
     }
     consume_digits_chunk_or_general(bytes, i, acc, overflow, digits)
 }

@@ -4,11 +4,7 @@ use super::invalid;
 use crate::Result;
 
 fn signed(neg: bool, f: f64) -> f64 {
-    if neg {
-        -f
-    } else {
-        f
-    }
+    f64::from_bits(f.to_bits() | (u64::from(neg) << 63))
 }
 
 /// Largest mantissa the exact fast path accepts: `acc as f64` is exact up to

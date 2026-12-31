@@ -757,3 +757,71 @@ fn digit_scanner_matches_naive_across_offsets_and_shapes() {
         }
     }
 }
+
+#[test]
+fn decimal_fast_paths_and_tail_boundaries_match_std() {
+    let tokens = [
+        "0.123456789012345",
+        "12.3456789012345",
+        "99.123456789012345",
+        "-12.3456789012345",
+        "12.34567890123456",
+        "123.4567890123456",
+        "12.345678901234567",
+        "12.3456789012345678",
+        "0.000000000000000",
+        "-0.000000000000000",
+        "123456789",
+        "1234567890",
+        "123456789012345678",
+    ];
+    let padded = ",padding-after-the-number";
+    for token in tokens {
+        for context in [
+            format!("{token}{padded}"),
+            format!("[{token}]"),
+            token.to_string(),
+        ] {
+            let bytes = context.as_bytes();
+            let offset = usize::from(bytes[0] == b'[');
+            let (num, end) = parse_prefix(bytes, offset).unwrap();
+            assert_eq!(end, offset + token.len(), "{context:?}");
+            if token.contains('.') {
+                let expect: f64 = token.parse().unwrap();
+                let Num::F64(got) = num else {
+                    panic!("expected F64 for {token:?}");
+                };
+                assert_eq!(got.to_bits(), expect.to_bits(), "{token:?}");
+            } else if let Ok(expect) = token.parse::<u64>() {
+                assert_eq!(num, Num::U64(expect), "{token:?}");
+            } else {
+                let Num::F64(got) = num else {
+                    panic!("expected F64 for {token:?}");
+                };
+                let expect: f64 = token.parse().unwrap();
+                assert_eq!(got.to_bits(), expect.to_bits(), "{token:?}");
+            }
+        }
+    }
+    for bad in [
+        "12.3456789012345x",
+        "12.3456789012345e",
+        "12.3456789012345e+",
+        "12..3456789012345",
+        "12a.3456789012345",
+        "123456789x",
+    ] {
+        for context in [format!("{bad}{padded}"), format!("[{bad}]")] {
+            let bytes = context.as_bytes();
+            let offset = usize::from(bytes[0] == b'[');
+            let error = parse_prefix(bytes, offset).unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::InvalidNumber, "{context:?}");
+            assert_eq!(error.offset(), offset, "{context:?}");
+        }
+    }
+    let neg_zero = b"-0.000000000000000";
+    let Num::F64(got) = parse_prefix(neg_zero, 0).unwrap().0 else {
+        panic!("expected F64");
+    };
+    assert_eq!(got.to_bits(), (-0.0_f64).to_bits());
+}

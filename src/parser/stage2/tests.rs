@@ -403,3 +403,35 @@ fn direct_colon_dispatch_preserves_error_precedence() {
         );
     }
 }
+
+#[test]
+fn object_member_value_dispatch_preserves_tokens_and_errors() {
+    let value =
+        ok(r#"{"t": true, "f": false, "n": null, "i": -12, "d": 0.5, "a": [1, 2], "o": {"k": 1}}"#);
+    let map = value.as_object().unwrap();
+    assert_eq!(map["t"], Value::Bool(true));
+    assert_eq!(map["f"], Value::Bool(false));
+    assert_eq!(map["n"], Value::Null);
+    assert_eq!(map["i"], Value::I64(-12));
+    assert_eq!(map["d"], Value::F64(0.5));
+    assert_eq!(map["a"], Value::Array(vec![Value::U64(1), Value::U64(2)]));
+    assert_eq!(map["o"]["k"], Value::U64(1));
+
+    for (src, kind, offset) in [
+        (r#"{"a": truex}"#, "unknown literal", 6),
+        (r#"{"a": falsey}"#, "unknown literal", 6),
+        (r#"{"a": null1}"#, "unknown literal", 6),
+        (r#"{"a": x}"#, "unknown literal", 6),
+        (r#"{"a": 01}"#, "invalid number", 6),
+        (r#"{"a": +1}"#, "invalid number", 6),
+        (r#"{"a": .5}"#, "invalid number", 6),
+    ] {
+        let e = err(src);
+        match e.kind() {
+            ErrorKind::Syntax(actual) => assert_eq!(&**actual, kind, "{src}"),
+            ErrorKind::InvalidNumber if kind == "invalid number" => {},
+            other => panic!("{src}: expected {kind}, got {other:?}"),
+        }
+        assert_eq!(e.offset(), offset, "{src}");
+    }
+}

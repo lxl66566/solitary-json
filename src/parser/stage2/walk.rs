@@ -8,11 +8,14 @@ use super::{
         NESTED_ARRAY_INITIAL_CAPACITY, ObjState, Step, syntax,
     },
     strings::{SpanCursor, StringSpans, parse_string_spanned},
-    tokens::{comma_follows, is_scalar_entry, is_token_entry, parse_token_at_byte},
+    tokens::{
+        action, byte_actions, comma_follows, is_scalar_entry, is_token_entry, parse_token_at_byte,
+        parse_token_classed_at_byte,
+    },
 };
 use crate::{
     Error, ErrorKind, Result,
-    parser::stage1::{CLASSES, class},
+    parser::number,
     value::{MAX_DEPTH, Map, Value},
 };
 
@@ -293,23 +296,25 @@ pub(crate) fn build<'a>(
                                     return Err(syntax("expected ':'", bytes, colon_off));
                                 }
                                 let value_b = unsafe { *bytes.get_unchecked(value_off) };
-                                let value_cls = CLASSES[usize::from(value_b)];
-                                let next_key = if value_cls & class::TOKEN != 0 {
-                                    let v = parse_token_at_byte(bytes, value_off, value_b)?;
-                                    map.insert_from_parser(key, v);
-                                    object_after_member(bytes, index, &mut idx, state, last_start)
-                                } else if value_cls & class::QUOTE != 0 {
-                                    let v = Value::Str(parse_string_spanned(
-                                        bytes,
-                                        value_off,
-                                        &mut clean_spans,
-                                        &mut dirty_spans,
-                                    )?);
-                                    map.insert_from_parser(key, v);
-                                    object_after_member(bytes, index, &mut idx, state, last_start)
-                                } else {
-                                    match value_b {
-                                        b'[' => {
+                                let next_key = {
+                                    let value = if value_b.wrapping_sub(b'0') <= 9 {
+                                        number::parse_at(bytes, value_off)?
+                                    } else if value_b == b'"' {
+                                        Value::Str(parse_string_spanned(
+                                            bytes,
+                                            value_off,
+                                            &mut clean_spans,
+                                            &mut dirty_spans,
+                                        )?)
+                                    } else {
+                                        let value_actions = byte_actions(value_b);
+                                        if value_actions & action::TOKEN_MASK != 0 {
+                                            parse_token_classed_at_byte(
+                                                bytes,
+                                                value_off,
+                                                value_actions,
+                                            )?
+                                        } else if value_actions & action::ARRAY_OPEN != 0 {
                                             if stack.len() + 1 >= MAX_DEPTH {
                                                 return Err(Error::at(
                                                     ErrorKind::DepthLimitExceeded,
@@ -317,9 +322,9 @@ pub(crate) fn build<'a>(
                                                     value_off,
                                                 ));
                                             }
-                                            // SAFETY: `idx <= last_start` keeps
-                                            // the index read in bounds; stage 1
-                                            // emits offsets inside `bytes`.
+                                            // SAFETY: `idx <= last_start` keeps the
+                                            // index read in bounds; stage 1 emits
+                                            // offsets inside `bytes`.
                                             if idx <= last_start
                                                 && unsafe {
                                                     *bytes.get_unchecked(
@@ -328,19 +333,12 @@ pub(crate) fn build<'a>(
                                                 } == b']'
                                             {
                                                 idx += 1;
-                                                map.insert_from_parser(
-                                                    key,
-                                                    Value::Array(Vec::new()),
-                                                );
-                                                object_after_member(
-                                                    bytes, index, &mut idx, state, last_start,
-                                                )
+                                                Value::Array(Vec::new())
                                             } else {
                                                 *pending_slot = map.insert_parser_slot(key);
                                                 break 'dispatch Step::PushArray;
                                             }
-                                        },
-                                        b'{' => {
+                                        } else if value_actions & action::OBJECT_OPEN != 0 {
                                             if stack.len() + 1 >= MAX_DEPTH {
                                                 return Err(Error::at(
                                                     ErrorKind::DepthLimitExceeded,
@@ -348,9 +346,9 @@ pub(crate) fn build<'a>(
                                                     value_off,
                                                 ));
                                             }
-                                            // SAFETY: `idx <= last_start` keeps
-                                            // the index read in bounds; stage 1
-                                            // emits offsets inside `bytes`.
+                                            // SAFETY: `idx <= last_start` keeps the
+                                            // index read in bounds; stage 1 emits
+                                            // offsets inside `bytes`.
                                             if idx <= last_start
                                                 && unsafe {
                                                     *bytes.get_unchecked(
@@ -359,26 +357,17 @@ pub(crate) fn build<'a>(
                                                 } == b'}'
                                             {
                                                 idx += 1;
-                                                map.insert_from_parser(
-                                                    key,
-                                                    Value::Object(Map::new()),
-                                                );
-                                                object_after_member(
-                                                    bytes, index, &mut idx, state, last_start,
-                                                )
+                                                Value::Object(Map::new())
                                             } else {
                                                 *pending_slot = map.insert_parser_slot(key);
                                                 break 'dispatch Step::PushObject;
                                             }
-                                        },
-                                        b']' | b'}' | b',' | b':' => {
+                                        } else {
                                             return Err(syntax("expected value", bytes, value_off));
-                                        },
-                                        _ => unreachable!(
-                                            "value byte outside the token, quote, and structural \
-                                             classes"
-                                        ),
-                                    }
+                                        }
+                                    };
+                                    map.insert_from_parser(key, value);
+                                    object_after_member(bytes, index, &mut idx, state, last_start)
                                 };
                                 match next_key {
                                     MemberNext::Key(next) => cur_off = next,

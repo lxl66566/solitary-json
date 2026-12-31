@@ -94,5 +94,13 @@ fn parse_string_dirty_spanned<'a>(
     if let Some(close) = dirty.take_if_open(open) {
         return scan::scan_string_to_close(bytes, open, close as usize);
     }
+    parse_string_unspanned(bytes, open)
+}
+
+/// Fallback for a string that has neither a clean nor a dirty stage-1 span.
+/// Kept out of line so the bounded dirty path's frame does not carry the
+/// full-scan variant's state.
+#[inline(never)]
+fn parse_string_unspanned(bytes: &[u8], open: usize) -> Result<Str<'_>> {
     scan::scan_string(bytes, open).map(|s| s.value)
 }

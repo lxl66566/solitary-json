@@ -14,7 +14,7 @@ mod escape;
 mod tests;
 
 pub(crate) use escape::{SIMPLE_ESCAPES, decode_unicode, simple_escape};
-use escape::{Unescape, decode_escape_into, validate_escape};
+use escape::{Unescape, copy_bytes, decode_escape_bounded, decode_escape_into, validate_escape};
 
 use crate::{Error, ErrorKind, Result, parser::error_at, value::Str};
 
@@ -222,30 +222,192 @@ pub(crate) fn scan_string_end(bytes: &[u8], open: usize) -> Result<usize> {
 #[allow(clippy::inline_always)] // keeps escape decoding in the string hot path
 pub(crate) fn scan_string_to_close(bytes: &[u8], open: usize, close: usize) -> Result<Str<'_>> {
     let start = open + 1;
-    let Some(first) = find_dirty_interest(bytes, start, close) else {
+    let capacity = close - start;
+    // Locate the first backslash or control byte. When it sits in the first
+    // eight content bytes (the common dirty case) the same word supplies the
+    // raw prefix copy after allocation.
+    let (first, prefix_word) = if start + 8 <= close {
+        // SAFETY: the bound covers the unaligned load inside the content.
+        let w = u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() });
+        let m = dirty_mask(w);
+        if m != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let k = (m.trailing_zeros() / 8) as usize;
+            (start + k, Some(w))
+        } else if start + 16 <= close {
+            // The first eight bytes are clean; check the next word before
+            // falling back to the general scan.
+            // SAFETY: the bound covers the second unaligned load.
+            let w = u64::from_le(unsafe {
+                bytes.as_ptr().add(start + 8).cast::<u64>().read_unaligned()
+            });
+            let m = dirty_mask(w);
+            if m != 0 {
+                #[allow(clippy::cast_possible_truncation)]
+                let k = (m.trailing_zeros() / 8) as usize;
+                (start + 8 + k, None)
+            } else {
+                let Some(first) = find_dirty_interest(bytes, start + 16, close) else {
+                    return Ok(Str::Static(str_slice(bytes, start, close)));
+                };
+                (first, None)
+            }
+        } else {
+            let Some(first) = find_dirty_interest(bytes, start + 8, close) else {
+                return Ok(Str::Static(str_slice(bytes, start, close)));
+            };
+            (first, None)
+        }
+    } else if start >= close {
         return Ok(Str::Static(str_slice(bytes, start, close)));
+    } else if start + 8 <= bytes.len() {
+        // SAFETY: the load fits in the input; lanes past `close` are masked.
+        let w = u64::from_le(unsafe { bytes.as_ptr().add(start).cast::<u64>().read_unaligned() });
+        let m = dirty_mask(w) & ((1_u64 << (capacity * 8)) - 1);
+        if m == 0 {
+            return Ok(Str::Static(str_slice(bytes, start, close)));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let k = (m.trailing_zeros() / 8) as usize;
+        (start + k, None)
+    } else {
+        // SAFETY: `start < close <= bytes.len()`.
+        let tail = unsafe { bytes.get_unchecked(start..close) };
+        let Some(k) = tail.iter().position(|&b| b == b'\\' || b < 0x20) else {
+            return Ok(Str::Static(str_slice(bytes, start, close)));
+        };
+        (start + k, None)
     };
-    // SAFETY: `find_dirty_interest` only returns offsets below `close`.
+    // SAFETY: the search only returns offsets below `close`.
     if unsafe { *bytes.get_unchecked(first) } != b'\\' {
         return Err(control_char(bytes, first));
     }
-    let mut u = Unescape::new_owned(bytes, start, first, close - start);
-    let mut i = first;
-    loop {
-        i = decode_escape_into::<true>(bytes, i, &mut u, open)?;
-        debug_assert!(i <= close);
-        let Some(found) = find_dirty_interest(bytes, i, close) else {
-            u.push_raw::<true>(i, close);
-            return Ok(u.finish());
-        };
-        // SAFETY: `find_dirty_interest` only returns offsets below `close`.
-        if unsafe { *bytes.get_unchecked(found) } == b'\\' {
-            u.push_raw::<true>(i, found);
-            i = found;
-        } else {
-            return Err(control_char(bytes, found));
+    let mut out = Vec::with_capacity(capacity);
+    let base: *mut u8 = out.as_mut_ptr();
+    let dst_end = base as usize + capacity;
+    let mut dst = base;
+    if let Some(w) = prefix_word {
+        // SAFETY: `prefix_word` is set only when `capacity >= 8`; the bytes
+        // past `first - start` are overwritten by later writes or remain
+        // outside the final length.
+        unsafe {
+            base.cast::<u64>().write_unaligned(w);
+            dst = base.add(first - start);
+        }
+    } else if first > start {
+        let prefix = first - start;
+        // SAFETY: the raw prefix before the first escape is inside the input
+        // and fits the output allocation above.
+        unsafe {
+            copy_bytes(bytes.as_ptr().add(start), dst, prefix);
+            dst = dst.add(prefix);
         }
     }
+    let mut i = first;
+    loop {
+        i = decode_escape_bounded(bytes, i, &mut dst)?;
+        debug_assert!(i <= close);
+        let (next, found) = copy_dirty_until_interest(bytes, i, close, dst, dst_end);
+        dst = next;
+        let Some(found) = found else {
+            break;
+        };
+        // SAFETY: `copy_dirty_until_interest` only returns offsets below `close`.
+        if unsafe { *bytes.get_unchecked(found) } != b'\\' {
+            return Err(control_char(bytes, found));
+        }
+        i = found;
+    }
+    // SAFETY: `dst` stays within the allocation, so the difference is the
+    // initialized prefix length.
+    let written = dst as usize - base as usize;
+    debug_assert!(written <= capacity);
+    // SAFETY: `written` bytes have been initialized, and raw input segments
+    // plus decoded escapes always form valid UTF-8.
+    unsafe {
+        out.set_len(written);
+        Ok(Str::Dynamic(String::from_utf8_unchecked(out)))
+    }
+}
+
+/// Scan raw content `from..end`, copying bytes before the first backslash or
+/// control byte into the output at `dst`. A full word is stored before
+/// narrowing to the hit offset; later writes overwrite the speculative tail,
+/// which stays inside the allocation because unescaping never expands past
+/// the raw content length. Returns the advanced output pointer and the hit
+/// offset, or `None` after copying through `end`.
+#[inline(always)]
+#[allow(clippy::inline_always)] // keeps raw segment scanning and copying in the dirty string loop
+fn copy_dirty_until_interest(
+    bytes: &[u8],
+    from: usize,
+    end: usize,
+    mut dst: *mut u8,
+    dst_end: usize,
+) -> (*mut u8, Option<usize>) {
+    let mut i = from;
+    while i + 8 <= end {
+        // SAFETY: `i + 8 <= end <= bytes.len()` covers the load, and the
+        // output allocation has room because `dst` never trails the consumed
+        // raw offset by less than the remaining raw length.
+        let w = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+        let m = dirty_mask(w);
+        // SAFETY: the full word fits the output allocation by the invariant
+        // above.
+        unsafe { dst.cast::<u64>().write_unaligned(w) };
+        if m != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let k = (m.trailing_zeros() / 8) as usize;
+            // SAFETY: `k < 8`, so the result stays inside the allocation.
+            return (unsafe { dst.add(k) }, Some(i + k));
+        }
+        // SAFETY: the loop bound keeps `dst + 8` inside the allocation.
+        dst = unsafe { dst.add(8) };
+        i += 8;
+    }
+    let rem = end - i;
+    if rem == 0 {
+        return (dst, None);
+    }
+    if i + 8 <= bytes.len() {
+        // SAFETY: `i + 8 <= bytes.len()` covers the load; lanes at or past
+        // `end` are masked out below.
+        let w = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
+        let m = dirty_mask(w) & ((1_u64 << (rem * 8)) - 1);
+        #[allow(clippy::cast_possible_truncation)]
+        let k = if m != 0 {
+            (m.trailing_zeros() / 8) as usize
+        } else {
+            rem
+        };
+        if dst_end - dst as usize >= 8 {
+            // SAFETY: the room check keeps the full word inside the output
+            // allocation; the bytes past `k` are overwritten by later writes
+            // or left outside the final length.
+            unsafe { dst.cast::<u64>().write_unaligned(w) };
+        } else if k != 0 {
+            // SAFETY: `k <= rem` raw bytes fit the remaining output room.
+            unsafe { copy_bytes(bytes.as_ptr().add(i), dst, k) };
+        }
+        // SAFETY: `k <= rem < 8` and the room covers `k` bytes.
+        let next = unsafe { dst.add(k) };
+        return (next, (m != 0).then_some(i + k));
+    }
+    // Near the end of input the word load would run past `bytes`; scan the
+    // few remaining bytes directly.
+    // SAFETY: `i < end <= bytes.len()`.
+    let tail = unsafe { bytes.get_unchecked(i..end) };
+    let k = tail
+        .iter()
+        .position(|&b| b == b'\\' || b < 0x20)
+        .unwrap_or(rem);
+    if k != 0 {
+        // SAFETY: `k <= rem` raw bytes fit the remaining output room.
+        unsafe { copy_bytes(bytes.as_ptr().add(i), dst, k) };
+    }
+    // SAFETY: `k <= rem < 8` and the room covers `k` bytes.
+    let next = unsafe { dst.add(k) };
+    (next, (k != rem).then_some(i + k))
 }
 
 /// Cold syntax error for a raw control byte inside a string.
@@ -333,20 +495,22 @@ fn find_interest(bytes: &[u8], from: usize) -> Option<usize> {
         .map(|k| i + k)
 }
 
+/// Lane mask for bytes that are a backslash or a control byte (`< 0x20`).
+const fn dirty_mask(w: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIBITS: u64 = 0x8080_8080_8080_8080;
+    const BACKSLASHES: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const CONTROL_LIMIT: u64 = 0x2020_2020_2020_2020;
+    let x = w ^ BACKSLASHES;
+    ((x.wrapping_sub(ONES) & !x) | (w.wrapping_sub(CONTROL_LIMIT) & !w)) & HIBITS
+}
+
 /// Offset of the first backslash or raw control byte at or after `from` and
 /// below `end`. Same SWAR scheme as [`find_interest`] with the quote removed
 /// and an explicit end.
 #[inline(always)]
 #[allow(clippy::inline_always)] // avoids per-escape call overhead in dirty strings
 fn find_dirty_interest(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIBITS: u64 = 0x8080_8080_8080_8080;
-    const BACKSLASHES: u64 = 0x5c5c_5c5c_5c5c_5c5c;
-    const CONTROL_LIMIT: u64 = 0x2020_2020_2020_2020;
-    const fn mask(w: u64) -> u64 {
-        let x = w ^ BACKSLASHES;
-        ((x.wrapping_sub(ONES) & !x) | (w.wrapping_sub(CONTROL_LIMIT) & !w)) & HIBITS
-    }
     if from >= end {
         return None;
     }
@@ -354,14 +518,14 @@ fn find_dirty_interest(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
     while i + 16 <= end {
         // SAFETY: the loop bound covers both unaligned 8-byte loads.
         let w0 = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
-        let m0 = mask(w0);
+        let m0 = dirty_mask(w0);
         if m0 != 0 {
             #[allow(clippy::cast_possible_truncation)]
             return Some(i + (m0.trailing_zeros() / 8) as usize);
         }
         // SAFETY: `i + 16 <= end` covers the second load.
         let w1 = u64::from_le(unsafe { bytes.as_ptr().add(i + 8).cast::<u64>().read_unaligned() });
-        let m1 = mask(w1);
+        let m1 = dirty_mask(w1);
         if m1 != 0 {
             #[allow(clippy::cast_possible_truncation)]
             return Some(i + 8 + (m1.trailing_zeros() / 8) as usize);
@@ -371,7 +535,7 @@ fn find_dirty_interest(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
     if i + 8 <= end {
         // SAFETY: `i + 8 <= end` covers the load.
         let w = u64::from_le(unsafe { bytes.as_ptr().add(i).cast::<u64>().read_unaligned() });
-        let m = mask(w);
+        let m = dirty_mask(w);
         if m != 0 {
             #[allow(clippy::cast_possible_truncation)]
             return Some(i + (m.trailing_zeros() / 8) as usize);
@@ -385,7 +549,7 @@ fn find_dirty_interest(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
         let rem = end - i;
         debug_assert!(rem < 8);
         let lane_mask = (1_u64 << (rem * 8)) - 1;
-        let m = mask(w) & lane_mask;
+        let m = dirty_mask(w) & lane_mask;
         if m != 0 {
             #[allow(clippy::cast_possible_truncation)]
             return Some(i + (m.trailing_zeros() / 8) as usize);

@@ -333,6 +333,11 @@ fn scan_string_to_close_decodes_and_validates() {
     assert_eq!(value.as_str(), "plain");
     assert!(matches!(value, Str::Static(_)));
 
+    let long_clean = b"\"0123456789abcdefghij\"";
+    let value = scan_string_to_close(long_clean, 0, long_clean.len() - 1).unwrap();
+    assert_eq!(value.as_str(), "0123456789abcdefghij");
+    assert!(matches!(value, Str::Static(_)));
+
     let escaped = b"\"a\\n\\u03bb\\uD83D\\uDE00\"";
     let close = escaped.len() - 1;
     let value = scan_string_to_close(escaped, 0, close).unwrap();
@@ -351,4 +356,27 @@ fn scan_string_to_close_decodes_and_validates() {
     let err = scan_string_to_close(bad, 0, 4).unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::InvalidEscape);
     assert_eq!(err.offset(), 2);
+}
+
+#[test]
+fn scan_string_to_close_matches_full_scan_errors() {
+    let docs: &[&[u8]] = &[
+        b"\"a\\q\"",
+        b"\"a\\u12G\"",
+        b"\"a\\u12\"",
+        b"\"a\\uD800x\"",
+        b"\"a\\uDC00\"",
+        b"\"a\\uD800\\u0041\"",
+        b"\"a\\n\nb\"",
+        b"\"\x1f\\n\"",
+    ];
+    for doc in docs {
+        let close = doc.len() - 1;
+        let full = scan_string(doc, 0).unwrap_err();
+        let bounded = scan_string_to_close(doc, 0, close).unwrap_err();
+        assert_eq!(bounded.kind(), full.kind(), "doc {doc:?}");
+        assert_eq!(bounded.offset(), full.offset(), "doc {doc:?}");
+        assert_eq!(bounded.line(), full.line(), "doc {doc:?}");
+        assert_eq!(bounded.column(), full.column(), "doc {doc:?}");
+    }
 }

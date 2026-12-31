@@ -65,6 +65,66 @@ pub(super) fn decode_escape_into<const BOUNDED: bool>(
     Ok(pos)
 }
 
+/// Decode one strict JSON escape whose backslash is at `esc` directly into
+/// `dst`, advancing the pointer past the written bytes. Errors match
+/// [`decode_escape_into`]. The bounded caller guarantees `esc + 1` is inside
+/// the input and that the output has room for the decoded byte or scalar,
+/// which is at most the escape's raw length.
+#[inline(always)]
+#[allow(clippy::inline_always)] // keeps raw bounded decoding in the string scan loop
+pub(super) fn decode_escape_bounded(bytes: &[u8], esc: usize, dst: &mut *mut u8) -> Result<usize> {
+    debug_assert!(esc + 1 < bytes.len());
+    // SAFETY: the bounded contract above places `esc + 1` inside `bytes`.
+    let next = unsafe { *bytes.get_unchecked(esc + 1) };
+    let simple = SIMPLE_ESCAPES[usize::from(next)];
+    if simple != 0 {
+        // SAFETY: the caller reserves the full raw content length, which
+        // covers every decoded byte.
+        unsafe {
+            (*dst).write(simple);
+            *dst = (*dst).add(1);
+        }
+        return Ok(esc + 2);
+    }
+    if next != b'u' {
+        return Err(error_at(ErrorKind::InvalidEscape, bytes, esc));
+    }
+    let (c, pos) = decode_unicode(bytes, esc)?;
+    *dst = write_scalar(c, *dst);
+    Ok(pos)
+}
+
+/// Encode `c` as UTF-8 at `dst` and return the pointer past its bytes.
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::cast_possible_truncation)] // each UTF-8 byte is masked to 8 bits
+fn write_scalar(c: char, dst: *mut u8) -> *mut u8 {
+    let code = u32::from(c);
+    // SAFETY: the caller provides room for the scalar's UTF-8 encoding, which
+    // needs at most four bytes.
+    unsafe {
+        if code < 0x80 {
+            dst.write(code as u8);
+            return dst.add(1);
+        }
+        if code < 0x800 {
+            dst.write((0xc0 | (code >> 6)) as u8);
+            dst.add(1).write((0x80 | (code & 0x3f)) as u8);
+            return dst.add(2);
+        }
+        if code < 0x1_0000 {
+            dst.write((0xe0 | (code >> 12)) as u8);
+            dst.add(1).write((0x80 | ((code >> 6) & 0x3f)) as u8);
+            dst.add(2).write((0x80 | (code & 0x3f)) as u8);
+            return dst.add(3);
+        }
+        dst.write((0xf0 | (code >> 18)) as u8);
+        dst.add(1).write((0x80 | ((code >> 12) & 0x3f)) as u8);
+        dst.add(2).write((0x80 | ((code >> 6) & 0x3f)) as u8);
+        dst.add(3).write((0x80 | (code & 0x3f)) as u8);
+        dst.add(4)
+    }
+}
+
 /// Validate one strict JSON escape whose backslash is at `esc` without
 /// materializing output. A backslash as the final input byte leaves the
 /// string unterminated at `open`. Returns the position just past the escape.

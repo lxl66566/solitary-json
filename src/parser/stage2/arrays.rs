@@ -99,6 +99,16 @@ fn parse_flat_scalar_leaf<'a>(
     Ok(leaf)
 }
 
+/// Publish the length of an array frame vector after a pair run writes its
+/// slots. All slots below `len` are initialized.
+#[inline(always)]
+#[allow(clippy::inline_always)] // folds the length update into the pair run
+fn set_items_len(items: &mut Vec<Value<'_>>, len: usize) {
+    // SAFETY: existing elements below the run's starting length and the slots
+    // written by the caller cover `0..len`.
+    unsafe { items.set_len(len) };
+}
+
 /// Parse a run of sibling flat scalar arrays as elements of the open array
 /// frame `items`/`state`. The caller has consumed the opening `[` of the
 /// first array and verified that its first element entry at `*idx` starts a
@@ -120,76 +130,100 @@ pub(super) fn try_parse_flat_scalar_run<'a>(
     let mut cur = *idx;
     let mut start = cur;
     let mut arr_state = *state;
-    'run: loop {
+    loop {
         // Two-element numeric arrays (coordinate pairs) skip the counted
-        // scan/parse split and consume the parent separator directly. Non-number
-        // pairs break out to the counted flat-array scan below.
-        if start + 4 <= len {
-            // SAFETY: `start + 3 < len`; stage 1 emits offsets inside `bytes`.
-            let (first_off, second_off, first_b, second_b, comma_b, close_b) = unsafe {
-                let first_off = *index.get_unchecked(start) as usize;
-                let second_off = *index.get_unchecked(start + 2) as usize;
-                (
-                    first_off,
-                    second_off,
-                    *bytes.get_unchecked(first_off),
-                    *bytes.get_unchecked(second_off),
-                    *bytes.get_unchecked(*index.get_unchecked(start + 1) as usize),
-                    *bytes.get_unchecked(*index.get_unchecked(start + 3) as usize),
-                )
-            };
-            if comma_b == b',' && close_b == b']' {
-                'pair: {
-                    let first = match parse_number_token(bytes, first_off, first_b) {
-                        Some(first) => first?,
-                        None => break 'pair,
-                    };
-                    let second = match parse_number_token(bytes, second_off, second_b) {
-                        Some(second) => second?,
-                        None => break 'pair,
-                    };
-                    let mut leaf: Vec<Value<'a>> = Vec::with_capacity(2);
-                    let ptr = leaf.as_mut_ptr();
-                    // SAFETY: `leaf` has capacity 2 and both slots are
-                    // uninitialized; publishing length 2 moves both values in.
-                    unsafe {
-                        ptr.write(first);
-                        ptr.add(1).write(second);
-                        leaf.set_len(2);
-                    }
-                    cur = start + 4;
-                    push_array_item(items, Value::Array(leaf));
-                    progressed = true;
-                    if cur + 2 <= len {
-                        // SAFETY: `cur + 1 < len`; both entries exist and stage 1
-                        // emits offsets inside `bytes`.
-                        let (delim, open) =
-                            unsafe { (*index.get_unchecked(cur), *index.get_unchecked(cur + 1)) };
-                        if unsafe { *bytes.get_unchecked(delim as usize) } == b',' {
-                            arr_state = ArrState::Value;
-                            cur += 1;
-                            if unsafe { *bytes.get_unchecked(open as usize) } == b'[' {
-                                start = cur + 1;
-                                continue 'run;
-                            }
-                            break 'run;
-                        }
-                        arr_state = ArrState::CommaOrClose;
-                        break 'run;
-                    }
-                    let Some(&delim) = index.get(cur) else {
-                        arr_state = ArrState::CommaOrClose;
-                        break 'run;
-                    };
-                    // SAFETY: stage 1 emits offsets inside `bytes`.
-                    if unsafe { *bytes.get_unchecked(delim as usize) } != b',' {
-                        arr_state = ArrState::CommaOrClose;
-                        break 'run;
-                    }
-                    cur += 1;
-                    arr_state = ArrState::Value;
-                    break 'run;
+        // scan/parse split and consume the parent separator directly. The
+        // pair loop owns the parent vector cursor while it appends, and a
+        // shared six-entry bound covers both the pair and its separator plus
+        // the next sibling's opening bracket. Non-number pairs, malformed
+        // layouts, and the final entries fall through to the counted scan.
+        if start + 6 <= len {
+            let mut items_len = items.len();
+            let mut items_cap = items.capacity();
+            let mut items_ptr = items.as_mut_ptr();
+            while start + 6 <= len {
+                // SAFETY: `start + 5 < len`; stage 1 emits offsets inside
+                // `bytes`.
+                let (first_off, second_off, first_b, second_b, comma_b, close_b) = unsafe {
+                    let first_off = *index.get_unchecked(start) as usize;
+                    let second_off = *index.get_unchecked(start + 2) as usize;
+                    (
+                        first_off,
+                        second_off,
+                        *bytes.get_unchecked(first_off),
+                        *bytes.get_unchecked(second_off),
+                        *bytes.get_unchecked(*index.get_unchecked(start + 1) as usize),
+                        *bytes.get_unchecked(*index.get_unchecked(start + 3) as usize),
+                    )
+                };
+                if comma_b != b',' || close_b != b']' {
+                    break;
                 }
+                let first = match parse_number_token(bytes, first_off, first_b) {
+                    Some(Ok(value)) => value,
+                    Some(Err(error)) => {
+                        set_items_len(items, items_len);
+                        return Err(error);
+                    },
+                    None => break,
+                };
+                let second = match parse_number_token(bytes, second_off, second_b) {
+                    Some(Ok(value)) => value,
+                    Some(Err(error)) => {
+                        set_items_len(items, items_len);
+                        return Err(error);
+                    },
+                    None => break,
+                };
+                if items_len == items_cap {
+                    set_items_len(items, items_len);
+                    grow_array_items(items, items_len);
+                    items_cap = items.capacity();
+                    items_ptr = items.as_mut_ptr();
+                }
+                let mut leaf: Vec<Value<'a>> = Vec::with_capacity(2);
+                let ptr = leaf.as_mut_ptr();
+                // SAFETY: `leaf` has capacity 2 and both slots are
+                // uninitialized; `items_ptr` has room for `items_len`
+                // elements after the growth check. Publishing both lengths
+                // moves the values in.
+                unsafe {
+                    ptr.write(first);
+                    ptr.add(1).write(second);
+                    leaf.set_len(2);
+                    items_ptr.add(items_len).write(Value::Array(leaf));
+                }
+                items_len += 1;
+                // SAFETY: `start + 5 < len`; stage 1 emits offsets inside
+                // `bytes`.
+                let (delim, next) = unsafe {
+                    (
+                        *index.get_unchecked(start + 4),
+                        *index.get_unchecked(start + 5),
+                    )
+                };
+                if unsafe { *bytes.get_unchecked(delim as usize) } == b',' {
+                    if unsafe { *bytes.get_unchecked(next as usize) } == b'[' {
+                        start += 6;
+                        continue;
+                    }
+                    set_items_len(items, items_len);
+                    *idx = start + 5;
+                    *state = ArrState::Value;
+                    return Ok(true);
+                }
+                set_items_len(items, items_len);
+                *idx = start + 4;
+                *state = ArrState::CommaOrClose;
+                return Ok(true);
+            }
+            if items_len != items.len() {
+                set_items_len(items, items_len);
+            }
+            if start != *idx {
+                progressed = true;
+                cur = start - 1;
+                arr_state = ArrState::Value;
             }
         }
         let Some((end, count)) = scan_flat_scalar_array(bytes, index, start) else {

@@ -215,8 +215,8 @@ pub(crate) fn build<'a>(
                                 let nb = unsafe { *bytes.get_unchecked(next as usize) };
                                 if nb == b',' {
                                     idx += 1;
-                                    *state = ArrState::Value;
                                     let Some(&next) = index.get(idx) else {
+                                        *state = ArrState::Value;
                                         continue 'walk;
                                     };
                                     let nb = unsafe { *bytes.get_unchecked(next as usize) };
@@ -226,6 +226,7 @@ pub(crate) fn build<'a>(
                                         cur_b = nb;
                                         continue;
                                     }
+                                    *state = ArrState::Value;
                                     continue 'walk;
                                 }
                                 if nb == b']' {

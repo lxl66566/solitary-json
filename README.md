@@ -32,19 +32,15 @@ Disable default features for a DOM-only build. More usage, including `Map` entri
 
 In the recorded benchmark run, `solitary-json` has the highest throughput in native serialization, typed deserialization, and typed serialization.
 
-- Native parse: 1.3–2.2x faster than `simd-json` and 2.0–4.2x faster than `serde_json`. `sonic-rs` (native build) and `asmjson` still parse faster, and `flexon` is faster only on `twitter.json`.
-- Native serialization: 1.9–4.3x faster than `simd-json`.
 - Typed deserialization: 1.2–1.9x faster than every other implementation.
-- Typed serialization: 2.8–3.6x faster than every other implementation.
+- Typed serialization: 2.8–3.5x faster than every other implementation.
+- Native parse: 1.3–2.8x faster than `simd-json` and 2.0–4.7x faster than `serde_json`. `sonic-rs` (native build) and `asmjson` still parse faster, and `flexon` is faster only on `twitter.json`.
+- Native serialization: 1.9–4.2x faster than `simd-json`.
 
 Per-corpus values are in [`benches/results/benchmarks.json`](benches/results/benchmarks.json).
+
+![Typed serde benchmarks](benches/results/serde.svg)
 
 ![Native parse benchmarks](benches/results/parse.svg)
 
 ![Native serialize benchmarks](benches/results/serialize.svg)
-
-![Typed serde benchmarks](benches/results/serde.svg)
-
-## Python extension
-
-An experimental CPython extension lives under `crates/solitary-json-python` and exposes `solitary_json` (`loads`, `dumps`, `dumps_pretty`, `dumps_bytes`). It targets CPython 3.10+ GIL builds and builds with `python3 python/build_ext.py`; tests run with `PYTHONPATH=python python3 -m unittest discover -s python/tests`. Parsing builds Python objects directly from the stage-1 index with a per-parse key intern cache; serialization walks Python objects through the shared writer core. Integer literals wider than `u64`/`i64` stay exact Python integers, non-finite floats serialize as `null`, and syntax errors raise `solitary_json.JSONDecodeError` (a `ValueError` subclass) with line, column, and character offset in the message.

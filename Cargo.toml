@@ -1,11 +1,6 @@
-[workspace]
-members        = ["benches", "crates/solitary-json-python"]
-default-members = ["."]
-exclude        = ["fuzz"]
-
 [package]
 name         = "solitary-json"
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.89"
 description  = "SIMD-accelerated JSON parser and serializer with serde support"
@@ -13,16 +8,15 @@ repository   = "https://github.com/lxl66566/solitary-json"
 license      = "MIT OR Apache-2.0"
 keywords     = ["json", "parser", "serde", "simd"]
 categories   = ["encoding", "parser-implementations"]
+include      = ["/LICENSE-*", "/README.md", "/examples/**", "/src/**", "/tests/**"]
 # Bench targets live in the `benches` workspace package; stop root auto-discovery
 # from claiming `benches/*.rs`.
 autobenches  = false
-include      = [
-  "/LICENSE-*",
-  "/README.md",
-  "/examples/**",
-  "/src/**",
-  "/tests/**"
-]
+
+[workspace]
+members         = ["benches", "crates/solitary-json-python"]
+exclude         = ["fuzz"]
+default-members = ["."]
 
 [[example]]
 name              = "typed"
@@ -50,8 +44,8 @@ serde_json    = { version = "1.0.157", features = ["float_roundtrip", "preserve_
 
 [features]
 default = ["serde"]
-serde   = ["dep:serde", "indexmap/serde"]
 python  = []
+serde   = ["dep:serde", "indexmap/serde"]
 
 [lints.clippy]
 all                     = { level = "warn", priority = -1 }

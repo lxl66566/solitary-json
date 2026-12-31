@@ -270,6 +270,67 @@ fn flat_scalar_pair_run_and_fallbacks() {
 }
 
 #[test]
+fn pair_run_handles_number_and_literal_siblings() {
+    let value = ok(r"[[-1.5, 2], [true, false], [3, null], [4], [5, 6], [7, 8, 9], [-0.0, 1e2]]");
+    let items = value.as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    assert_eq!(
+        items[0],
+        Value::Array(vec![Value::F64(-1.5), Value::U64(2)])
+    );
+    assert_eq!(
+        items[1],
+        Value::Array(vec![Value::Bool(true), Value::Bool(false)])
+    );
+    assert_eq!(items[2], Value::Array(vec![Value::U64(3), Value::Null]));
+    assert_eq!(items[3], Value::Array(vec![Value::U64(4)]));
+    assert_eq!(items[4], Value::Array(vec![Value::U64(5), Value::U64(6)]));
+    assert_eq!(
+        items[5],
+        Value::Array(vec![Value::U64(7), Value::U64(8), Value::U64(9)])
+    );
+    assert_eq!(
+        items[6][0].as_f64().unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert_eq!(items[6][1], Value::F64(100.0));
+
+    for (src, offset) in [("[[1,02],[3,4]]", 4), ("[[1,2],[3x,4]]", 8)] {
+        let e = err(src);
+        assert_eq!(e.kind(), &ErrorKind::InvalidNumber, "{src}");
+        assert_eq!(e.offset(), offset, "{src}");
+    }
+    let e = err("[[1,2],[tru,3]]");
+    match e.kind() {
+        ErrorKind::Syntax(message) => assert_eq!(&**message, "unknown literal"),
+        other => panic!("expected syntax error, got {other:?}"),
+    }
+    assert_eq!(e.offset(), 8);
+}
+
+#[test]
+fn nested_array_initial_capacity_covers_short_rings() {
+    let ring_pairs = (0..31)
+        .map(|i| format!("[{i},{}]", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!("[[{ring_pairs}]]");
+    let value = ok(&src);
+    let Value::Array(root) = &value else {
+        unreachable!("root parsed as non-array");
+    };
+    assert!(root.capacity() >= 31);
+    assert_eq!(root.len(), 1);
+    let Value::Array(ring) = &root[0] else {
+        unreachable!("nested value parsed as non-array");
+    };
+    assert!(ring.capacity() >= 31);
+    assert_eq!(ring.len(), 31);
+    assert_eq!(ring[0], Value::Array(vec![Value::U64(0), Value::U64(1)]));
+    assert_eq!(ring[30], Value::Array(vec![Value::U64(30), Value::U64(31)]));
+}
+
+#[test]
 fn structural_error_messages_and_offsets() {
     let cases = [
         (r#"{"a"}"#, "expected ':'", 4),

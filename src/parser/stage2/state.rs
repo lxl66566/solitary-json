@@ -59,8 +59,10 @@ pub(super) const INITIAL_ARRAY_CAPACITY: usize = 16;
 /// element is itself an array (or for such a root array). Nested numeric
 /// lists (coordinate rings and similar) are typically longer than mixed
 /// arrays, and their elements are allocations, so a larger first block avoids
-/// an early reallocation.
-pub(super) const NESTED_ARRAY_INITIAL_CAPACITY: usize = 32;
+/// an early reallocation. 31 elements (992 bytes on 64-bit) stay inside the
+/// common 1 KiB allocator size class; 32 elements (1024 bytes) enter the next
+/// class.
+pub(super) const NESTED_ARRAY_INITIAL_CAPACITY: usize = 31;
 
 /// Initial object map capacity. Small objects dominate object-heavy corpora;
 /// larger objects grow through [`Map::insert_from_parser`].
